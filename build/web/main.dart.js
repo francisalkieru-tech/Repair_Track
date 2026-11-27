@@ -128390,7 +128390,7 @@ case 5:p.r=b
 if(p.c!=null)p.D(new A.aXq())
 case 4:o=p.r
 o.toString
-q=A.aiY("https://repair-tracker-app-e9ace.web.app/appliance/"+o,o,p.e)
+q=A.aiY("repairtrack://appliance/"+o,o,p.e)
 s=1
 break
 case 1:return A.r(q,r)}})
