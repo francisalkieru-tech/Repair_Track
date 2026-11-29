@@ -253,9 +253,7 @@ class _SchedulePickerState extends State<SchedulePicker> {
         : (selected ? Colors.white : Colors.black);
     final strike = closed ? TextDecoration.lineThrough : null;
 
-    return Tooltip(
-      message: closed ? (_schedule.closedReason(d) ?? 'Closed') : '',
-      child: Material(
+    final card = Material(
         color: selected
             ? Colors.black
             : (closed ? const Color(0xFFF3F4F6) : Colors.white),
@@ -308,8 +306,10 @@ class _SchedulePickerState extends State<SchedulePicker> {
             ),
           ),
         ),
-      ),
-    );
+      );
+    return closed
+        ? Tooltip(message: _schedule.closedReason(d) ?? 'Closed', child: card)
+        : card;
   }
 
   Widget _summary() {

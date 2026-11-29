@@ -3008,24 +3008,30 @@ class _ScheduleAssignSheetState extends State<_ScheduleAssignSheet> {
 
               // 1) Service type
               _sectionTitle('1', 'Service type'),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _modeCard(
-                    value: 'shop',
-                    icon: Icons.store_outlined,
-                    title: 'On-Site',
-                    description: 'Customer brings the appliance to the shop.',
-                  ),
-                  const SizedBox(width: 10),
-                  _modeCard(
-                    value: 'home',
-                    icon: Icons.home_outlined,
-                    title: 'Tech Visit',
-                    description:
-                        'Technician goes to the customer\'s address.',
-                  ),
-                ],
+              // IntrinsicHeight: this sheet scrolls (unbounded height), so
+              // a Row with "stretch" needs a height to stretch to. Without
+              // it the cards fail to lay out and the rest of the sheet stays
+              // blank.
+              IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _modeCard(
+                      value: 'shop',
+                      icon: Icons.store_outlined,
+                      title: 'On-Site',
+                      description: 'Customer brings the appliance to the shop.',
+                    ),
+                    const SizedBox(width: 10),
+                    _modeCard(
+                      value: 'home',
+                      icon: Icons.home_outlined,
+                      title: 'Tech Visit',
+                      description:
+                          'Technician goes to the customer\'s address.',
+                    ),
+                  ],
+                ),
               ),
               if (isHome && widget.address.trim().isNotEmpty) ...[
                 const SizedBox(height: 8),
