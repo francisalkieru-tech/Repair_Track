@@ -223,9 +223,10 @@ class _ScheduleCard extends StatelessWidget {
                             borderRadius: BorderRadius.circular(20),
                           ),
                           child: Text(
-                            AppConstants.displayLabel(status),
+                            AppConstants.displayLabel(status).toUpperCase(),
                             style: TextStyle(
-                              fontSize: 10,
+                              fontSize: 11,
+                              letterSpacing: 0.4,
                               fontWeight: FontWeight.w700,
                               color: colors.$2,
                             ),
@@ -334,9 +335,10 @@ void _showScheduleDetails(BuildContext context, Map<String, dynamic> data) {
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
-                          AppConstants.displayLabel(status),
+                          AppConstants.displayLabel(status).toUpperCase(),
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 12,
+                            letterSpacing: 0.5,
                             fontWeight: FontWeight.w700,
                             color: colors.$2,
                           ),

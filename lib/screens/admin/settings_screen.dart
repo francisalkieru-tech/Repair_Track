@@ -8,6 +8,8 @@ import '../../services/auth_service.dart';
 import '../../services/storage_service.dart';
 import '../auth/Welcome_screen.dart';
 import '../../utils/constants.dart';
+import '../../utils/shop_schedule.dart';
+import 'package:firebase_core/firebase_core.dart' show FirebaseException;
 import 'admin_theme.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -40,6 +42,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     'and SMS notifications.',
                 icon: Icons.storefront_outlined,
                 child: _ShopInfoSection(storageService: _storageService),
+              ),
+              const SizedBox(height: 16),
+              // Open days/hours, closed dates and the "closed today" switch.
+              // Used for the On-Site bring-in date and the customer banner.
+              _SettingsCard(
+                title: 'Shop Schedule',
+                subtitle: 'Open days and hours. Customers are only given '
+                    'bring-in dates when the shop is open.',
+                icon: Icons.event_available_outlined,
+                child: const _ShopScheduleSection(),
               ),
               const SizedBox(height: 28),
               const _GroupLabel('Your Account'),
@@ -539,6 +551,12 @@ class _ShopInfoSectionState extends State<_ShopInfoSection> {
   String _address = '';
   String _contactNumber = '';
   String _businessHours = '';
+  // "Need Help?" contacts shown to customers (empty = option hidden)
+  String _supportSms = AppConstants.defaultSupportSms;
+  String _facebookUrl = AppConstants.defaultFacebookUrl;
+  // The shop's own warranty policy (prefilled when a repair is completed and
+  // shown on the appliance QR page)
+  String _warrantyPolicy = AppConstants.defaultWarrantyPolicy;
   String? _logoUrl;
   bool _logoLoadFailed = false;
   bool _isLoading = true;
@@ -573,6 +591,16 @@ class _ShopInfoSectionState extends State<_ShopInfoSection> {
           _address = data['address'] ?? '';
           _contactNumber = data['contactNumber'] ?? '';
           _businessHours = data['businessHours'] ?? '';
+          // Not set yet -> show the defaults customers currently see
+          _supportSms = data.containsKey('supportSmsNumber')
+              ? (data['supportSmsNumber'] as String? ?? '')
+              : AppConstants.defaultSupportSms;
+          _facebookUrl = data.containsKey('facebookUrl')
+              ? (data['facebookUrl'] as String? ?? '')
+              : AppConstants.defaultFacebookUrl;
+          _warrantyPolicy = data.containsKey('warrantyPolicy')
+              ? (data['warrantyPolicy'] as String? ?? '')
+              : AppConstants.defaultWarrantyPolicy;
           _logoUrl = data['logoUrl'] as String?;
           _logoLoadFailed = false;
           _isLoading = false;
@@ -687,6 +715,84 @@ class _ShopInfoSectionState extends State<_ShopInfoSection> {
       }
     } catch (e) {
       debugPrint('Edit Business Hours failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open editor: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _editSupportSms() async {
+    try {
+      final result = await _showEditFieldDialog(
+        context,
+        title: 'Help SMS Number',
+        initialValue: _supportSms,
+        hint: 'Leave empty to hide this option',
+        keyboardType: TextInputType.phone,
+      );
+
+      if (result != null && result != _supportSms && mounted) {
+        setState(() => _supportSms = result);
+        await _saveField('supportSmsNumber', result);
+      }
+    } catch (e) {
+      debugPrint('Edit Help SMS Number failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open editor: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _editWarrantyPolicy() async {
+    try {
+      final result = await _showEditFieldDialog(
+        context,
+        title: 'Warranty Policy',
+        initialValue: _warrantyPolicy,
+        hint: 'e.g. 30 days on the same problem. Covers labor and replaced '
+            'parts only. Not covered: physical or water damage.',
+        maxLines: 5,
+      );
+
+      if (result != null && mounted) {
+        // Keep it short enough to read on the QR page.
+        final policy =
+            result.length > 500 ? result.substring(0, 500) : result.trim();
+        if (policy != _warrantyPolicy) {
+          setState(() => _warrantyPolicy = policy);
+          await _saveField('warrantyPolicy', policy);
+        }
+      }
+    } catch (e) {
+      debugPrint('Edit Warranty Policy failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open editor: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _editFacebookUrl() async {
+    try {
+      final result = await _showEditFieldDialog(
+        context,
+        title: 'Facebook Page Link',
+        initialValue: _facebookUrl,
+        hint: 'Leave empty to hide this option',
+        keyboardType: TextInputType.url,
+      );
+
+      if (result != null && result != _facebookUrl && mounted) {
+        setState(() => _facebookUrl = result);
+        await _saveField('facebookUrl', result);
+      }
+    } catch (e) {
+      debugPrint('Edit Facebook Page Link failed: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not open editor: $e')),
@@ -868,6 +974,30 @@ class _ShopInfoSectionState extends State<_ShopInfoSection> {
           label: 'Business Hours',
           value: _businessHours.isEmpty ? 'Not yet set' : _businessHours,
           onEdit: _editBusinessHours,
+        ),
+        // Shown to customers under "Need Help?" on their home screen
+        const Divider(height: 1, color: kAdminCardBorder),
+        _DataRow(
+          label: 'Help SMS Number',
+          value: _supportSms.isEmpty ? 'Hidden' : _supportSms,
+          onEdit: _editSupportSms,
+        ),
+        const Divider(height: 1, color: kAdminCardBorder),
+        _DataRow(
+          label: 'Facebook Page Link',
+          value: _facebookUrl.isEmpty ? 'Hidden' : _facebookUrl,
+          onEdit: _editFacebookUrl,
+        ),
+        // Written into every completed repair; customers see it on the QR page
+        const Divider(height: 1, color: kAdminCardBorder),
+        _DataRow(
+          label: 'Warranty Policy',
+          value: _warrantyPolicy.isEmpty
+              ? 'Not set'
+              : (_warrantyPolicy.replaceAll('\n', ' ').length > 70
+                  ? '${_warrantyPolicy.replaceAll('\n', ' ').substring(0, 70)}...'
+                  : _warrantyPolicy.replaceAll('\n', ' ')),
+          onEdit: _editWarrantyPolicy,
         ),
       ],
     );
@@ -1206,16 +1336,16 @@ String _legacyStatusKey(String status) {
 const Map<String, String> _kDefaultSmsTemplates = {
   'Accepted':
       'RepairTrack: Your repair request (ID: {trackingId}) for your '
-          '{applianceType} has been ACCEPTED. Technician {technician} will '
-          'be assisting you.',
+          '{applianceType} has been ACCEPTED. We will text you the schedule '
+          'soon.',
   'Tech Visit':
       'RepairTrack: Technician {technician} will make a Tech Visit to '
           'your address to repair your {applianceType}. Please be available '
           'at that time.',
   'On-Site':
-      'RepairTrack: Your {applianceType} (ID: {trackingId}) has been '
-          'received on-site at our shop. Assigned to technician '
-          '{technician}. We will notify you once it is ready for pickup.',
+      'RepairTrack: Please bring your {applianceType} (ID: {trackingId}) '
+          'to our shop on the scheduled day. Technician {technician} will '
+          'assist you.',
   'In Process':
       'RepairTrack: Your {applianceType} repair (ID: {trackingId}) is '
           'now IN PROCESS.',
@@ -2203,6 +2333,287 @@ class _AppInfoSettingsSection extends StatelessWidget {
           onTap: () => _confirmSignOut(context),
         ),
       ],
+    );
+  }
+}
+
+// Shop Schedule: weekly open days/hours, closed dates, "closed today" switch
+class _ShopScheduleSection extends StatefulWidget {
+  const _ShopScheduleSection();
+
+  @override
+  State<_ShopScheduleSection> createState() => _ShopScheduleSectionState();
+}
+
+class _ShopScheduleSectionState extends State<_ShopScheduleSection> {
+  ShopSchedule _schedule = ShopSchedule.defaults();
+  bool _loading = true;
+
+  DocumentReference<Map<String, dynamic>> get _docRef =>
+      FirebaseFirestore.instance.collection('shopSettings').doc('config');
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final doc = await _docRef.get();
+      _schedule = ShopSchedule.fromConfig(doc.data());
+    } catch (e) {
+      debugPrint('Load shop schedule failed: $e');
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  // Writes whole fields (update replaces a map instead of merging it, so a
+  // removed closed date really disappears). Falls back to set() if the
+  // config document does not exist yet.
+  Future<void> _write(Map<String, dynamic> fields) async {
+    final data = {...fields, 'updatedAt': FieldValue.serverTimestamp()};
+    try {
+      await _docRef.update(data);
+    } on FirebaseException catch (e) {
+      if (e.code == 'not-found') {
+        data.removeWhere((k, v) => v is FieldValue && k != 'updatedAt');
+        await _docRef.set(data, SetOptions(merge: true));
+      } else {
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _saveWeek(Map<int, ShopDayHours> days) async {
+    final next = _schedule.copyWith(days: days);
+    setState(() => _schedule = next);
+    try {
+      await _write({
+        'schedule': next.scheduleToMap(),
+        'closedDates': next.closedDates,
+      });
+    } catch (e) {
+      _showError('Could not save the schedule: $e');
+    }
+  }
+
+  Future<void> _saveClosedDates(Map<String, String> dates) async {
+    final next = _schedule.copyWith(closedDates: dates);
+    setState(() => _schedule = next);
+    try {
+      await _write({
+        'schedule': next.scheduleToMap(),
+        'closedDates': next.closedDates,
+      });
+    } catch (e) {
+      _showError('Could not save the closed dates: $e');
+    }
+  }
+
+  Future<void> _toggleClosedToday(bool closed) async {
+    final key = ShopSchedule.dateKey(DateTime.now());
+    setState(() => _schedule = ShopSchedule(
+          configured: _schedule.configured,
+          days: _schedule.days,
+          closedDates: _schedule.closedDates,
+          closedTodayDate: closed ? key : null,
+        ));
+    try {
+      await _write({
+        'closedTodayDate': closed ? key : FieldValue.delete(),
+      });
+    } catch (e) {
+      _showError('Could not update "closed today": $e');
+    }
+  }
+
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.red),
+    );
+  }
+
+  Future<void> _pickTime(int weekday, {required bool isOpen}) async {
+    final hours = _schedule.days[weekday]!;
+    final current = isOpen ? hours.openMin : hours.closeMin;
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(hour: current ~/ 60, minute: current % 60),
+    );
+    if (picked == null) return;
+    final minutes = picked.hour * 60 + picked.minute;
+    final open = isOpen ? minutes : hours.openMin;
+    final close = isOpen ? hours.closeMin : minutes;
+    if (close <= open) {
+      _showError('Closing time must be after opening time.');
+      return;
+    }
+    final days = Map<int, ShopDayHours>.from(_schedule.days);
+    days[weekday] = hours.copyWith(openMin: open, closeMin: close);
+    await _saveWeek(days);
+  }
+
+  Future<void> _addClosedDate() async {
+    final now = DateTime.now();
+    final date = await showDatePicker(
+      context: context,
+      initialDate: now,
+      firstDate: now,
+      lastDate: DateTime(now.year + 2),
+    );
+    if (date == null || !mounted) return;
+    final label = await _askLabel();
+    if (label == null) return;
+    final dates = Map<String, String>.from(_schedule.closedDates);
+    dates[ShopSchedule.dateKey(date)] = label;
+    await _saveClosedDates(dates);
+  }
+
+  // Optional reason for the closed date (no autofocus on purpose: see the
+  // dialog autofocus bug on Flutter Web).
+  Future<String?> _askLabel() {
+    final controller = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reason (optional)'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(hintText: 'e.g. Holiday'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Add'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.all(20),
+        child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+      );
+    }
+
+    final todayKey = ShopSchedule.dateKey(DateTime.now());
+    final closedToday = _schedule.closedTodayDate == todayKey;
+    final dateKeys = _schedule.closedDates.keys.toList()..sort();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var wd = DateTime.monday; wd <= DateTime.sunday; wd++) ...[
+          _dayRow(wd),
+          const Divider(height: 1, color: kAdminCardBorder),
+        ],
+        const SizedBox(height: 6),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: const Text('Closed today only',
+              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500)),
+          subtitle: const Text(
+            'Use for a sudden closure. It switches itself off tomorrow.',
+            style: TextStyle(fontSize: 12, color: kAdminTextGray),
+          ),
+          value: closedToday,
+          onChanged: _toggleClosedToday,
+        ),
+        const Divider(height: 1, color: kAdminCardBorder),
+        const SizedBox(height: 12),
+        const Text('Closed dates',
+            style: TextStyle(fontSize: 12, color: kAdminTextGray)),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            for (final key in dateKeys)
+              InputChip(
+                label: Text(_chipLabel(key)),
+                onDeleted: () {
+                  final dates = Map<String, String>.from(_schedule.closedDates)
+                    ..remove(key);
+                  _saveClosedDates(dates);
+                },
+              ),
+            ActionChip(
+              avatar: const Icon(Icons.add, size: 16),
+              label: const Text('Add date'),
+              onPressed: _addClosedDate,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  String _chipLabel(String key) {
+    final parts = key.split('-');
+    final d = DateTime(
+        int.parse(parts[0]), int.parse(parts[1]), int.parse(parts[2]));
+    final label = _schedule.closedDates[key] ?? '';
+    final date = ShopSchedule.shortDate(d);
+    return label.isEmpty ? date : '$date · $label';
+  }
+
+  Widget _dayRow(int weekday) {
+    final hours = _schedule.days[weekday]!;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 92,
+            child: Text(
+              ShopSchedule.weekdayName(weekday),
+              style: const TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w500,
+                  color: kAdminTextDark),
+            ),
+          ),
+          Expanded(
+            child: hours.open
+                ? Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      TextButton(
+                        onPressed: () => _pickTime(weekday, isOpen: true),
+                        child: Text(ShopSchedule.formatMinutes(hours.openMin)),
+                      ),
+                      const Text('to'),
+                      TextButton(
+                        onPressed: () => _pickTime(weekday, isOpen: false),
+                        child:
+                            Text(ShopSchedule.formatMinutes(hours.closeMin)),
+                      ),
+                    ],
+                  )
+                : const Text('Closed',
+                    style: TextStyle(fontSize: 14, color: kAdminTextGray)),
+          ),
+          Switch(
+            value: hours.open,
+            onChanged: (v) {
+              final days = Map<int, ShopDayHours>.from(_schedule.days);
+              days[weekday] = hours.copyWith(open: v);
+              _saveWeek(days);
+            },
+          ),
+        ],
+      ),
     );
   }
 }

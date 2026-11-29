@@ -16,24 +16,39 @@ class AuthService {
     required String contactNumber,
     required String address,
   }) async {
+    UserCredential? result;
     try {
-      UserCredential result = await _auth.createUserWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
+      // Time limits so a weak connection ends with a message, not a spinner.
+      result = await _auth
+          .createUserWithEmailAndPassword(
+            email: email,
+            password: password,
+          )
+          .timeout(const Duration(seconds: 30));
 
-      await _db.collection('customers').doc(result.user!.uid).set({
-        'uid': result.user!.uid,
-        'name': name,
-        'email': email,
-        'contactNumber': contactNumber,
-        'address': address,
-        'createdAt': DateTime.now().toString(),
-        'role': 'customer',
-      });
+      await _db
+          .collection('customers')
+          .doc(result.user!.uid)
+          .set({
+            'uid': result.user!.uid,
+            'name': name,
+            'email': email,
+            'contactNumber': contactNumber,
+            'address': address,
+            'createdAt': DateTime.now().toString(),
+            'role': 'customer',
+          })
+          .timeout(const Duration(seconds: 15));
 
       return null;
     } catch (e) {
+      // The account was created but the profile could not be saved (bad
+      // connection). Remove the half-created account so the customer can
+      // simply try again instead of being stuck with "email already in use".
+      // (If this also fails, login creates the missing profile.)
+      try {
+        await result?.user?.delete();
+      } catch (_) {}
       return e.toString();
     }
   }
@@ -267,15 +282,20 @@ class AuthService {
     required String password,
   }) async {
     try {
-      UserCredential result = await _auth.signInWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
+      // Timeouts so a slow connection ends with a clear message instead of
+      // an endless spinner.
+      UserCredential result = await _auth
+          .signInWithEmailAndPassword(
+            email: email,
+            password: password,
+          )
+          .timeout(const Duration(seconds: 25));
 
       DocumentSnapshot adminDoc = await _db
           .collection('admins')
           .doc(result.user!.uid)
-          .get();
+          .get()
+          .timeout(const Duration(seconds: 15));
 
       if (adminDoc.exists) {
         return {'success': true, 'role': 'admin'};
@@ -284,7 +304,8 @@ class AuthService {
       DocumentSnapshot techAuthDoc = await _db
           .collection('technicianAuth')
           .doc(result.user!.uid)
-          .get();
+          .get()
+          .timeout(const Duration(seconds: 15));
 
       if (techAuthDoc.exists) {
         final data = techAuthDoc.data() as Map<String, dynamic>;
@@ -295,6 +316,25 @@ class AuthService {
         };
       }
 
+      // Customer: make sure the profile document exists. A sign-up that was cut
+      // off by a bad connection can leave an account without one.
+      try {
+        final custRef = _db.collection('customers').doc(result.user!.uid);
+        final custSnap = await custRef.get().timeout(const Duration(seconds: 10));
+        if (!custSnap.exists) {
+          await custRef.set({
+            'uid': result.user!.uid,
+            'name': '',
+            'email': email.trim(),
+            'contactNumber': '',
+            'address': '',
+            'createdAt': DateTime.now().toString(),
+            'role': 'customer',
+          }).timeout(const Duration(seconds: 10));
+        }
+      } catch (_) {
+        // Not fatal: the request form works without a saved profile.
+      }
       return {'success': true, 'role': 'customer'};
     } catch (e) {
       return {'success': false, 'error': e.toString()};
@@ -309,7 +349,9 @@ class AuthService {
   // FORGOT PASSWORD
   Future<String?> sendPasswordResetEmail(String email) async {
     try {
-      await _auth.sendPasswordResetEmail(email: email.trim());
+      await _auth
+          .sendPasswordResetEmail(email: email.trim())
+          .timeout(const Duration(seconds: 20));
       return null;
     } catch (e) {
       return e.toString();
@@ -330,6 +372,13 @@ class AuthService {
       return 'Invalid email or password.';
     } else if (error.contains('too-many-requests')) {
       return 'Too many attempts. Try again later.';
+    } else if (error.contains('network-request-failed') ||
+        error.toLowerCase().contains('network') ||
+        error.toLowerCase().contains('socket')) {
+      // Was falling through to the generic message below.
+      return 'No internet connection. Please check your connection and try again.';
+    } else if (error.toLowerCase().contains('timeout')) {
+      return 'This is taking longer than usual. Please try again.';
     }
     return 'An error occurred. Try again.';
   }

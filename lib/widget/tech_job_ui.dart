@@ -63,10 +63,12 @@ class TechStatusBadge extends StatelessWidget {
           ),
           const SizedBox(width: 6),
           Text(
-            AppConstants.displayLabel(status),
+            // Uppercase so the status reads clearly at a glance
+            AppConstants.displayLabel(status).toUpperCase(),
             style: TextStyle(
               fontSize: solid ? AppColors.fontLabel : AppColors.fontCaption,
               fontWeight: FontWeight.w700,
+              letterSpacing: 0.5,
               color: textColor,
             ),
           ),

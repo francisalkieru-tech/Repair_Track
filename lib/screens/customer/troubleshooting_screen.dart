@@ -11,6 +11,8 @@ import '../../utils/colors.dart';
 import '../../utils/ui_widgets.dart';
 import 'main_nav_screen.dart';
 import '../../services/sms_service.dart';
+import '../../services/appliance_service.dart';
+import '../../widget/shop_closed_notice.dart';
 
 
 String _newTrackingId() {
@@ -148,6 +150,34 @@ class _TroubleshootingScreenState extends State<TroubleshootingScreen> {
       if (widget.repairData['photoUrl'] != null) {
         docData['initialPhotoUrl'] = widget.repairData['photoUrl'];
       }
+
+      // Permanent appliance ID: reuse the one the customer picked, or create
+      // a new one. The ID stays the same across every future repair of this
+      // appliance (the tracking ID is still new for every request).
+      final pickedApplianceId =
+          (widget.repairData['applianceId'] as String?)?.trim() ?? '';
+      final isNewAppliance = pickedApplianceId.isEmpty;
+      String applianceId = pickedApplianceId;
+      if (isNewAppliance) {
+        try {
+          applianceId = await ApplianceService().newUniqueId();
+        } catch (_) {
+          // Could not check for a clash (offline); the odds are tiny.
+          applianceId = ApplianceService.randomId();
+        }
+      }
+      docData['applianceId'] = applianceId;
+      // Old request that had no appliance record: Admin adds that old repair
+      // to this appliance's history when the new repair is completed.
+      final previousTrackingIds =
+          ((widget.repairData['previousTrackingIds'] as List?) ?? const [])
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
+      if (isNewAppliance && previousTrackingIds.isNotEmpty) {
+        docData['previousTrackingIds'] = previousTrackingIds;
+      }
       // Fixed doc ref + set(): add() waits for the server ack, which can hang
       // on a slow network even though the write already reached Firestore
       // (admin sees it, customer stays stuck). We wait max 10s; if the server
@@ -190,12 +220,53 @@ class _TroubleshootingScreenState extends State<TroubleshootingScreen> {
               (widget.repairData['applianceType'] as String?) ?? 'appliance',
         );
       }
+      // Creates the appliance record (new appliance) or marks this request as
+      // the appliance's open repair. Best-effort: if it fails, Admin's QR /
+      // completion step creates the record from the request later.
+      Future<void> linkAppliance() async {
+        try {
+          final appRef = ApplianceService().ref(applianceId);
+          if (isNewAppliance) {
+            // Do not overwrite a record that already exists (it may already
+            // hold repair history, e.g. if Admin created it first).
+            if ((await appRef.get()).exists) return;
+            await appRef.set(ApplianceService.newApplianceData(
+              customerId: uid,
+              applianceType:
+                  (widget.repairData['applianceType'] as String?) ??
+                      'Appliance',
+              brand: widget.repairData['brand'] as String?,
+              model: widget.repairData['applianceModel'] as String?,
+              hasActiveRepair: true,
+              currentRepair: ApplianceService.currentFor(
+                status: 'Pending',
+                problem:
+                    (widget.repairData['problemDescription'] as String?) ?? '',
+                trackingId: trackingId,
+              ),
+            ));
+          } else {
+            await appRef.update({
+              'hasActiveRepair': true,
+              'currentRepair': ApplianceService.currentFor(
+                status: 'Pending',
+                problem:
+                    (widget.repairData['problemDescription'] as String?) ?? '',
+                trackingId: trackingId,
+              ),
+            });
+          }
+        } catch (_) {}
+      }
+
       if (confirmed) {
         unawaited(sendReceivedSms().catchError((_) {}));
+        unawaited(linkAppliance());
       } else {
         // Slow network: send the SMS only after the queued write syncs.
         unawaited(
             writeFuture.then((_) => sendReceivedSms()).catchError((_) {}));
+        unawaited(writeFuture.then((_) => linkAppliance()).catchError((_) {}));
       }
 
       if (!mounted) return;
@@ -555,6 +626,9 @@ class _TroubleshootingScreenState extends State<TroubleshootingScreen> {
               ),
               const SizedBox(height: 22),
 
+              // Shop closed today: wait for the next update when it opens
+              const ShopClosedNotice(tracking: true),
+
               // Tracking ID card
               Container(
                 width: double.infinity,
@@ -621,7 +695,7 @@ class _TroubleshootingScreenState extends State<TroubleshootingScreen> {
                     SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'We\'ve sent an SMS to your contact number with a link to track your repair status in real time.',
+                        'We will also text a tracking link to your contact number. If the text does not arrive, you can always track with the tracking ID above.',
                         style: TextStyle(
                             fontSize: AppColors.fontLabel,
                             height: 1.4,

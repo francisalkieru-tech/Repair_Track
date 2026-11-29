@@ -88,9 +88,11 @@ class TicketBadge extends StatelessWidget {
         border: Border.all(color: border),
       ),
       child: Text(
-        stage,
+        // Uppercase so the ticket stage reads clearly at a glance
+        stage.toUpperCase(),
         style: TextStyle(
-          fontSize: 11.5,
+          fontSize: 12,
+          letterSpacing: 0.6,
           fontWeight: FontWeight.w700,
           color: fg,
         ),

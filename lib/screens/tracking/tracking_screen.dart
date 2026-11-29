@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import '../../utils/colors.dart';
 import '../../utils/ui_widgets.dart';
 import '../../utils/constants.dart';
+import '../../utils/shop_schedule.dart';
+import '../../utils/privacy.dart';
+import '../../widget/shop_closed_notice.dart';
 import '../../services/firestore_service.dart';
 import '../../services/sms_service.dart';
 
@@ -75,8 +79,34 @@ class TrackingScreen extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // 1) Header: tracking ID + current status + plain-language message
-              _buildHeaderCard(status),
+              _buildHeaderCard(status, data),
               const SizedBox(height: 16),
+
+              // Shop is closed today: the request is saved, wait for the
+              // next update when the shop opens (not shown once finished).
+              if (status != AppConstants.statusCompleted &&
+                  status != AppConstants.statusDeclined)
+                ShopClosedNotice(
+                  tracking: true,
+                  scheduled: _showBringIn(status, data),
+                ),
+
+              // On-Site: when to bring the appliance (set by Admin right
+              // after the request was accepted)
+              if (_showBringIn(status, data)) ...[
+                _BringInNotice(
+                    bringInAt: (data['bringInAt'] as Timestamp).toDate()),
+                const SizedBox(height: 16),
+              ],
+
+              // Tech Visit: when the technician will come
+              if (AppConstants.isTechVisit(status) &&
+                  data['scheduledVisit'] is Timestamp) ...[
+                _VisitNotice(
+                    visitAt: (data['scheduledVisit'] as Timestamp).toDate(),
+                    technician: (data['assignedTechnician'] as String?) ?? ''),
+                const SizedBox(height: 16),
+              ],
 
               // 2) Customer action needed (parts decision) goes first
               if (data['partsDecisionStatus'] ==
@@ -102,8 +132,9 @@ class TrackingScreen extends StatelessWidget {
   }
 
   // Dark header card with ID, status badge and a short message
-  Widget _buildHeaderCard(String status) {
+  Widget _buildHeaderCard(String status, Map<String, dynamic> data) {
     final message = _statusMessage(status);
+    final updated = _lastUpdated(data);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(20),
@@ -143,9 +174,63 @@ class TrackingScreen extends StatelessWidget {
                   height: 1.4),
             ),
           ],
+          // Status changes when staff update it, so show when that last
+          // happened instead of implying live tracking.
+          if (updated != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Icon(Icons.schedule, size: 14, color: Colors.white60),
+                const SizedBox(width: 5),
+                Text(
+                  'Last updated: ${_formatUpdated(updated)}',
+                  style: const TextStyle(
+                      color: Colors.white60, fontSize: AppColors.fontCaption),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  // True only for the customer who made this request (signed in).
+  bool _showFull(Map<String, dynamic> data) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    return uid != null && uid == data['customerId'];
+  }
+
+  // Latest of: updatedAt, newest statusHistory entry, createdAt.
+  DateTime? _lastUpdated(Map<String, dynamic> data) {
+    DateTime? best;
+    void consider(dynamic v) {
+      if (v is Timestamp) {
+        final t = v.toDate();
+        if (best == null || t.isAfter(best!)) best = t;
+      }
+    }
+
+    consider(data['updatedAt']);
+    consider(data['createdAt']);
+    final history = data['statusHistory'];
+    if (history is List) {
+      for (final h in history) {
+        if (h is Map) consider(h['timestamp']);
+      }
+    }
+    return best;
+  }
+
+  // "Oct 15, 2026, 2:35 PM"
+  String _formatUpdated(DateTime t) =>
+      '${ShopSchedule.shortDate(t)}, '
+      '${ShopSchedule.formatMinutes(t.hour * 60 + t.minute)}';
+
+  // Show the bring-in card for On-Site requests: Admin sets the day and time
+  // in step 2 (after Accept), and the status becomes On-Site at that moment.
+  bool _showBringIn(String status, Map<String, dynamic> data) {
+    return AppConstants.isOnSite(status) && data['bringInAt'] is Timestamp;
   }
 
   // Short customer-friendly sentence for each status
@@ -154,11 +239,13 @@ class TrackingScreen extends StatelessWidget {
       case 'Pending':
         return 'We received your request. The shop will review it shortly.';
       case 'Accepted':
-        return 'Your request was accepted. A technician will be assigned.';
+        return 'Your request was accepted. We\'ll send you the schedule soon.';
       case 'Tech Visit':
-        return 'A technician will visit you at your address for the repair.';
+        return 'A technician will visit you at your address. See the '
+            'schedule below.';
       case 'On-Site':
-        return 'Your repair will be done on-site at the shop.';
+        return 'Please bring your appliance to the shop on the scheduled '
+            'day.';
       case 'Queued':
         return 'A technician is assigned and will start after finishing another job.';
       case 'In Process':
@@ -520,11 +607,22 @@ class TrackingScreen extends StatelessWidget {
             _buildInfoRow(Icons.label_outline, 'Model', model),
           _buildInfoRow(Icons.description_outlined, 'Problem',
               data['problemDescription'] ?? ''),
-          _buildInfoRow(Icons.person_outline, 'Name', data['name'] ?? ''),
+          // Anyone with the tracking link can open this page, so personal
+          // details are hidden unless the owner is signed in.
+          _buildInfoRow(Icons.person_outline, 'Name',
+              _showFull(data) ? '${data['name'] ?? ''}' : Privacy.maskName('${data['name'] ?? ''}')),
           _buildInfoRow(
-              Icons.phone_outlined, 'Contact', data['contactNumber'] ?? ''),
+              Icons.phone_outlined,
+              'Contact',
+              _showFull(data)
+                  ? '${data['contactNumber'] ?? ''}'
+                  : Privacy.maskPhone('${data['contactNumber'] ?? ''}')),
           _buildInfoRow(
-              Icons.location_on_outlined, 'Address', data['address'] ?? ''),
+              Icons.location_on_outlined,
+              'Address',
+              _showFull(data)
+                  ? '${data['address'] ?? ''}'
+                  : Privacy.maskAddress('${data['address'] ?? ''}')),
           if (photoUrl != null && photoUrl.isNotEmpty) ...[
             const SizedBox(height: 4),
             const Text(
@@ -686,11 +784,13 @@ class TrackingScreen extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Text(
-            // Queued is shown to customers as "Waiting to Process"
-            AppConstants.displayLabel(status),
+            // Queued is shown to customers as "Waiting to Process".
+            // Uppercase and bold so the status is clear at a glance.
+            AppConstants.displayLabel(status).toUpperCase(),
             style: const TextStyle(
-                fontSize: AppColors.fontLabel,
-                fontWeight: FontWeight.w600,
+                fontSize: AppColors.fontBody,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.8,
                 color: textColor),
           ),
         ],
@@ -927,6 +1027,156 @@ class _CustomerPartsDecisionPanelState
             _deadlineLabel(),
             style: const TextStyle(
                 fontSize: AppColors.fontCaption, color: Color(0xFF9A3412)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shown to the customer when Admin accepted the request as On-Site:
+/// the day and hour to bring the appliance, the shop's hours that day and
+/// the shop address.
+class _BringInNotice extends StatefulWidget {
+  final DateTime bringInAt;
+  const _BringInNotice({required this.bringInAt});
+
+  @override
+  State<_BringInNotice> createState() => _BringInNoticeState();
+}
+
+class _BringInNoticeState extends State<_BringInNotice> {
+  ShopSchedule _schedule = ShopSchedule.defaults();
+  String _address = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('shopSettings')
+          .doc('config')
+          .get()
+          .timeout(const Duration(seconds: 8));
+      final data = doc.data();
+      _schedule = ShopSchedule.fromConfig(data);
+      _address = (data?['address'] as String?)?.trim() ?? '';
+    } catch (_) {
+      // The card still shows the bring-in time without shop details.
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final when = widget.bringInAt;
+    final hours = _schedule.configured ? _schedule.hoursLabel(when) : '';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.event_available_outlined,
+                  size: 20, color: AppColors.textDark),
+              SizedBox(width: 8),
+              Text('BRING YOUR APPLIANCE',
+                  style: TextStyle(
+                      fontSize: AppColors.fontCaption,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.8,
+                      color: AppColors.textDark)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            ShopSchedule.bringInLabel(when),
+            style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+                color: AppColors.textDark),
+          ),
+          if (hours.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text('Shop hours that day: $hours',
+                style: const TextStyle(
+                    fontSize: AppColors.fontLabel,
+                    color: AppColors.textGray)),
+          ],
+          if (_address.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(_address,
+                style: const TextStyle(
+                    fontSize: AppColors.fontLabel,
+                    color: AppColors.textGray)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Shown to the customer when Admin scheduled a Tech Visit: the day and hour
+/// the technician will come to their address.
+class _VisitNotice extends StatelessWidget {
+  final DateTime visitAt;
+  final String technician;
+  const _VisitNotice({required this.visitAt, required this.technician});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.home_repair_service_outlined,
+                  size: 20, color: AppColors.textDark),
+              SizedBox(width: 8),
+              Text('TECHNICIAN VISIT',
+                  style: TextStyle(
+                      fontSize: AppColors.fontCaption,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.8,
+                      color: AppColors.textDark)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            ShopSchedule.bringInLabel(visitAt),
+            style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+                color: AppColors.textDark),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            technician.isEmpty
+                ? 'Please make sure someone is home at that time.'
+                : 'Technician $technician will come. Please make sure '
+                    'someone is home at that time.',
+            style: const TextStyle(
+                fontSize: AppColors.fontLabel, color: AppColors.textGray),
           ),
         ],
       ),

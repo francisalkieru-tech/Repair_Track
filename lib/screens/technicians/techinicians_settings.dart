@@ -74,7 +74,6 @@ class _TechnicianSettingsScreenState extends State<TechnicianSettingsScreen> {
           .collection('technicians')
           .doc(widget.technicianDocId)
           .update({
-        'name': _nameController.text.trim(),
         'phoneNumber': _phoneController.text.trim(),
       });
 
@@ -457,13 +456,20 @@ class _TechnicianSettingsScreenState extends State<TechnicianSettingsScreen> {
         children: [
           _fieldLabel('Full Name'),
           const SizedBox(height: 7),
+          // The name is set by Admin (the shop uses it to match jobs to
+          // technicians), so it cannot be edited here.
           _field(
             controller: _nameController,
             icon: Icons.person_outline,
-            enabled: _isEditing,
-            validator: (v) => v == null || v.trim().isEmpty
-                ? 'Please enter your name'
-                : null,
+            enabled: false,
+            validator: (v) => null,
+          ),
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'To change your name, ask the Admin.',
+              style: TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
+            ),
           ),
           const SizedBox(height: 16),
           _fieldLabel('Email Address'),

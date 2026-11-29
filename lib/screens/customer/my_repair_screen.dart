@@ -297,11 +297,14 @@ class MyRepairScreen extends StatelessWidget {
                                             ),
                                             const SizedBox(width: 6),
                                             Text(
+                                              // Uppercase for clarity
                                               AppConstants.displayLabel(
-                                                  status),
+                                                      status)
+                                                  .toUpperCase(),
                                               style: TextStyle(
                                                 fontSize:
                                                     AppColors.fontCaption,
+                                                letterSpacing: 0.5,
                                                 fontWeight: FontWeight.w700,
                                                 color: color,
                                               ),

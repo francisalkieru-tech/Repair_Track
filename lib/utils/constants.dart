@@ -1,4 +1,18 @@
 class AppConstants {
+  // Starting text for the warranty terms when a repair is completed. Each shop
+  // writes its own in Settings > Shop Info > Warranty Policy
+  // (shopSettings/config: warrantyPolicy); this is only the default.
+  static const String defaultWarrantyPolicy =
+      'Covers the same issue that was repaired. Does not cover new '
+      'damage or misuse.';
+
+  // "Need Help?" contact defaults. Admin can change both in
+  // Settings > Shop Info (shopSettings/config: supportSmsNumber, facebookUrl);
+  // these are only used until Admin sets them.
+  static const String defaultSupportSms = '+639273919370';
+  static const String defaultFacebookUrl =
+      'https://www.facebook.com/share/19L7Qf7xzh/';
+
   // Repair Status Labels
   static const String statusPending = 'Pending';
   static const String statusAccepted = 'Accepted';

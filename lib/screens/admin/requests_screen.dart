@@ -9,6 +9,9 @@ import '../../utils/qr_downloader.dart';
 import '../../utils/qr_printer.dart';
 import '../../utils/qr_sticker.dart';
 import '../../services/firestore_service.dart';
+import '../../services/appliance_service.dart';
+import '../../widget/schedule_picker.dart';
+import '../../utils/shop_schedule.dart';
 import '../../services/sms_service.dart';
 import '../../services/storage_service.dart';
 import 'admin_theme.dart';
@@ -123,7 +126,7 @@ class _RequestsScreenState extends State<RequestsScreen>
                     _buildList(pendingDocs,
                         emptyText: 'No new repair requests.'),
                     _buildList(acceptedDocs,
-                        emptyText: 'No accepted requests yet.'),
+                        emptyText: 'No accepted requests waiting for a schedule.'),
                     _buildList(inProcessDocs,
                         emptyText: 'No ongoing repairs right now.'),
                   ],
@@ -258,6 +261,7 @@ Future<void> _advanceTechnicianQueue({
 
 // QR is available only for eligible statuses.
 const _kQrEligibleStatuses = {
+  AppConstants.statusAccepted, // QR ready as soon as the request is accepted
   AppConstants.statusTechVisit,
   AppConstants.statusOnSite,
   AppConstants.legacyInHome, // un-migrated data
@@ -278,6 +282,14 @@ Widget buildRequestCard(BuildContext context, String docId, Map<String, dynamic>
     final partsSource = data['partsSource'] as String?;
     final showPartsReadyBadge =
         status == 'Waiting for Parts' && partsDecisionStatus == 'decided';
+    // Step 2 of the flow: an Accepted request with no technician yet needs
+    // its schedule and technician set (see _ScheduleAssignSheet).
+    final needsSchedule = _needsScheduleAndTechnician(data);
+    final actionLabel = needsSchedule
+        ? (MediaQuery.of(context).size.width < 600
+            ? 'Set schedule'
+            : 'Set schedule and technician')
+        : 'Update';
 
     return Material(
       color: const Color(0xFFD9D9D9),
@@ -457,11 +469,11 @@ Widget buildRequestCard(BuildContext context, String docId, Map<String, dynamic>
                         horizontal:
                             MediaQuery.of(context).size.width < 600 ? 12 : 18,
                         vertical: 10),
-                    child: const Row(
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          'Update',
+                          actionLabel,
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w700,
@@ -483,13 +495,37 @@ Widget buildRequestCard(BuildContext context, String docId, Map<String, dynamic>
     );
   }
 
+// Every Accepted request still needs step 2: On-Site / Tech Visit, the day
+// and time, and the technician. (An old request that already has a technician
+// keeps it selected in that sheet and can be reassigned there.)
+bool _needsScheduleAndTechnician(Map<String, dynamic> data) {
+  final status = data['status'] ?? 'Pending';
+  return status == AppConstants.statusAccepted;
+}
+
 void _handleCardTap(BuildContext context, String docId, Map<String, dynamic> data) {
     final status = data['status'] ?? 'Pending';
     if (status == 'Pending') {
       _openReviewSheet(context, docId, data);
+    } else if (_needsScheduleAndTechnician(data)) {
+      _openScheduleSheet(context, docId, data);
     } else {
       _openUpdateSheet(context, docId, data);
     }
+  }
+
+void _openScheduleSheet(BuildContext context, String docId, Map<String, dynamic> data) {
+    _showCenteredDialog(
+      context,
+      _ScheduleAssignSheet(
+        docId: docId,
+        trackingId: data['trackingId'] ?? '',
+        name: data['name'] ?? '',
+        contactNumber: data['contactNumber'] ?? '',
+        address: data['address'] ?? '',
+        applianceType: data['applianceType'] ?? '',
+      ),
+    );
   }
 
 void showQrDialog(BuildContext context, String trackingId, String customerName) {
@@ -600,12 +636,15 @@ String? _latestPartsNote(Map<String, dynamic> data) {
 
 // TECHNICIAN ASSIGNMENT — fair queue by default, Admin can still override.
 // The system suggests the next technician in the queue who is clocked in
-// today and available (fair rotation). Admin can accept that, or choose a
-// different available technician when the job needs another skill (the
-// override is flagged in the ticket history). For an already-assigned ticket
-// Admin can "Reassign to next in queue" or choose someone else.
+// today and available (fair rotation, tagged "Next in queue"). Admin can
+// keep that pick, or tap another available technician when the job needs
+// another skill (the override is flagged in the ticket history). Every
+// technician is shown as a card: On duty / Off duty, Available / Busy and
+// how many active jobs they have. Only available technicians can be picked.
+// For an already-assigned ticket Admin can "Reassign to next in queue" or
+// tap someone else.
 class _TechnicianPickerField extends StatefulWidget {
-  /// Technician already on the ticket (null when accepting a new request).
+  /// Technician already on the ticket (null when assigning a new request).
   final String? initialTechnician;
 
   /// Allows "Reassign to next in queue" for a ticket that already has a
@@ -645,6 +684,152 @@ class _TechnicianPickerFieldState extends State<_TechnicianPickerField> {
     });
   }
 
+  // Small colored label used inside a technician card.
+  Widget _chip(String text, Color bg, Color fg, {IconData? icon}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 12, color: fg),
+            const SizedBox(width: 3),
+          ],
+          Text(text,
+              style: TextStyle(
+                  fontSize: 11, fontWeight: FontWeight.w700, color: fg)),
+        ],
+      ),
+    );
+  }
+
+  Widget _techCard({
+    required Map<String, dynamic> t,
+    required List<Map<String, dynamic>> allData,
+    required bool isChosen,
+    required bool isCurrent,
+    required bool isNextPick,
+    required bool selectable,
+    required VoidCallback onTap,
+  }) {
+    final name = (t['name'] ?? '') as String;
+    final clockedIn = isTechnicianClockedIn(t);
+    final assignable = isTechnicianAssignable(allData, t);
+    final jobs = activeJobsForTechnician(allData, name).length;
+    final specialist = technicianCoversAppliance(t, widget.applianceType);
+    final skills = technicianSpecializations(t);
+    // Dim technicians who cannot take the job (unless already on it).
+    final dim = !selectable && !isChosen;
+
+    return Opacity(
+      opacity: dim ? 0.6 : 1,
+      child: Material(
+        color: isChosen ? const Color(0xFFF3F4F6) : Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: selectable ? onTap : null,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: isChosen ? Colors.black : const Color(0xFFE5E7EB),
+                width: isChosen ? 1.6 : 1,
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                CircleAvatar(
+                  radius: 18,
+                  backgroundColor:
+                      isChosen ? Colors.black : const Color(0xFFE5E7EB),
+                  child: Text(
+                    name.isEmpty ? '?' : name[0].toUpperCase(),
+                    style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: isChosen ? Colors.white : Colors.black),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF111827)),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          clockedIn
+                              ? _chip('On duty', const Color(0xFFDCFCE7),
+                                  const Color(0xFF166534),
+                                  icon: Icons.circle)
+                              : _chip('Off duty', const Color(0xFFF3F4F6),
+                                  const Color(0xFF6B7280),
+                                  icon: Icons.circle_outlined),
+                          if (clockedIn)
+                            assignable
+                                ? _chip('Available', const Color(0xFFDBEAFE),
+                                    const Color(0xFF1D4ED8))
+                                : _chip('Busy', const Color(0xFFFEF3C7),
+                                    const Color(0xFF92400E)),
+                          if (isCurrent)
+                            _chip('Current', const Color(0xFFE5E7EB),
+                                Colors.black),
+                          if (isNextPick)
+                            _chip('Next in queue', Colors.black, Colors.white,
+                                icon: Icons.flag_outlined),
+                          if (specialist)
+                            _chip('Specialist', const Color(0xFFEDE9FE),
+                                const Color(0xFF5B21B6),
+                                icon: Icons.star_outline),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '$jobs active ${jobs == 1 ? 'job' : 'jobs'}'
+                        '${skills.isEmpty ? '' : '  •  ${skills.join(', ')}'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Color(0xFF6B7280)),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  isChosen
+                      ? Icons.check_circle
+                      : (selectable
+                          ? Icons.radio_button_unchecked
+                          : Icons.block_outlined),
+                  size: 22,
+                  color: isChosen ? Colors.black : const Color(0xFF9CA3AF),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
@@ -682,6 +867,14 @@ class _TechnicianPickerFieldState extends State<_TechnicianPickerField> {
             final isManual = manualTech != null;
             final reassigning = _reassigning || isManual;
 
+            // The queue's own suggestion (fair rotation + specialist match)
+            final nextPick = nextTechnicianInQueue(
+              allData,
+              techs,
+              excludeName: hasCurrent ? current : null,
+              applianceType: widget.applianceType,
+            );
+
             // Who is (or will be) on the ticket
             Map<String, dynamic>? chosen;
             if (isManual) {
@@ -691,12 +884,7 @@ class _TechnicianPickerFieldState extends State<_TechnicianPickerField> {
                 if (t['name'] == current) chosen = t;
               }
             } else {
-              chosen = nextTechnicianInQueue(
-                allData,
-                techs,
-                excludeName: hasCurrent ? current : null,
-                applianceType: widget.applianceType,
-              );
+              chosen = nextPick;
             }
             _report(
               chosen?['name'] as String? ??
@@ -705,166 +893,111 @@ class _TechnicianPickerFieldState extends State<_TechnicianPickerField> {
               isManual,
             );
 
-            String tag(Map<String, dynamic> t) {
-              if (!isTechnicianClockedIn(t)) return 'Off duty';
-              if (isTechnicianAssignable(allData, t)) return 'Available';
-              return 'Busy';
-            }
-
             final noOne = chosen == null && !(hasCurrent && !reassigning);
             final specialistMatch = chosen != null &&
                 technicianCoversAppliance(chosen, widget.applianceType);
             final anySpecialist = techs
                 .any((t) => technicianCoversAppliance(t, widget.applianceType));
+            final canPick = !hasCurrent || widget.allowReassign;
+            final display = orderTechniciansByAvailability(allData, techs);
 
-            return Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF9FAFB),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFFE5E7EB)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.engineering_outlined,
-                          size: 18, color: Color(0xFF374151)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          noOne
-                              ? 'No technician available'
-                              : (chosen?['name'] ?? current ?? '') as String,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: noOne
-                                ? const Color(0xFF991B1B)
-                                : const Color(0xFF111827),
-                          ),
-                        ),
-                      ),
-                      if (!noOne)
-                        Text(
-                          isManual
-                              ? 'Chosen by admin'
-                              : reassigning
-                                  ? 'Next in queue'
-                                  : hasCurrent
-                                      ? 'Assigned'
-                                      : 'Next in queue',
-                          style: const TextStyle(
-                              fontSize: 11.5, color: Color(0xFF6B7280)),
-                        ),
-                    ],
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Short explanation of the current pick
+                Text(
+                  noOne
+                      ? 'No technician is clocked in and free right now. '
+                          'Technicians must Clock In on their app first.'
+                      : specialistMatch
+                          ? 'Matched to a technician who specializes in '
+                              '${widget.applianceType}. Jobs are still shared '
+                              'fairly within the specialists.'
+                          : anySpecialist
+                              ? 'No ${widget.applianceType} specialist is free '
+                                  'right now, so the next available technician '
+                                  'was picked. You can tap another one below.'
+                              : 'The technician tagged "Next in queue" is '
+                                  'picked so jobs are shared fairly. Tap '
+                                  'another available technician if this job '
+                                  'needs a different skill.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: noOne
+                        ? const Color(0xFF991B1B)
+                        : const Color(0xFF6B7280),
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    noOne
-                        ? 'No technician is clocked in and free right now. '
-                            'Technicians must Clock In on their app first.'
-                        : specialistMatch
-                            ? 'Matched to a technician who specializes in '
-                                '${widget.applianceType}. Jobs are still shared '
-                                'fairly within the specialists.'
-                            : anySpecialist
-                                ? 'No ${widget.applianceType} specialist is free '
-                                    'right now, so the next available technician '
-                                    'was picked. You can choose another one below.'
-                                : 'Default is the next technician in the queue, so '
-                                    'jobs are shared fairly. You can choose another '
-                                    'technician if this job needs a different skill.',
-                    style: const TextStyle(
-                        fontSize: 11.5, color: Color(0xFF6B7280)),
-                  ),
-                  if (hasCurrent && widget.allowReassign) ...[
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton.icon(
-                        onPressed: () {
-                          setState(() {
-                            _reassigning = !reassigning;
-                            _manualName = null;
-                            _reportedKey = null;
-                          });
-                        },
-                        icon: Icon(
-                            reassigning ? Icons.undo : Icons.swap_horiz,
-                            size: 16),
-                        label: Text(reassigning
-                            ? 'Keep $current'
-                            : 'Reassign to next in queue'),
-                      ),
-                    ),
-                  ],
-                  // Override: choose a different available technician
-                  if (choices.isNotEmpty &&
-                      (!hasCurrent || widget.allowReassign)) ...[
-                    const SizedBox(height: 10),
-                    DropdownButtonFormField<String>(
-                      value: isManual ? _manualName : null,
-                      isExpanded: true,
-                      hint: const Text('Choose a different technician'),
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                        contentPadding:
-                            EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      ),
-                      items: [
-                        for (final t in choices)
-                          DropdownMenuItem(
-                            value: t['name'] as String,
-                            child: Text(
-                              '${t['name']}'
-                              '${technicianSpecializations(t).isEmpty ? '' : ' — ${technicianSpecializations(t).join(', ')}'}',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                      onChanged: (value) => setState(() {
-                        _manualName = value;
-                        _reportedKey = null;
-                      }),
-                    ),
-                    if (isManual)
-                      TextButton(
-                        onPressed: () => setState(() {
+                ),
+                if (isManual) ...[
+                  const SizedBox(height: 4),
+                  const Text('Chosen by admin',
+                      style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF374151))),
+                ],
+                if (hasCurrent && widget.allowReassign) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () {
+                        setState(() {
+                          _reassigning = !reassigning;
                           _manualName = null;
                           _reportedKey = null;
-                        }),
-                        child: const Text('Back to the queue pick'),
-                      ),
-                  ],
-                  if (queue.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    const Text('Queue',
-                        style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF374151))),
-                    const SizedBox(height: 2),
-                    for (int i = 0; i < queue.length; i++)
-                      Text(
-                        '${i + 1}. ${queue[i]['name']} — ${tag(queue[i])}'
-                        '${technicianCoversAppliance(queue[i], widget.applianceType) ? ' • Specialist' : ''}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: queue[i]['name'] == chosen?['name']
-                              ? Colors.black
-                              : const Color(0xFF6B7280),
-                          fontWeight: queue[i]['name'] == chosen?['name']
-                              ? FontWeight.w700
-                              : FontWeight.w400,
-                        ),
-                      ),
-                  ],
+                        });
+                      },
+                      icon: Icon(
+                          reassigning ? Icons.undo : Icons.swap_horiz,
+                          size: 16),
+                      label: Text(reassigning
+                          ? 'Keep $current'
+                          : 'Reassign to next in queue'),
+                    ),
+                  ),
                 ],
-              ),
+                const SizedBox(height: 10),
+                if (display.isEmpty)
+                  const Text('No technicians yet. Add one in Technicians.',
+                      style:
+                          TextStyle(fontSize: 12.5, color: Color(0xFF6B7280)))
+                else
+                  for (final t in display) ...[
+                    _techCard(
+                      t: t,
+                      allData: allData,
+                      isChosen: chosen?['name'] == t['name'],
+                      isCurrent: hasCurrent && t['name'] == current,
+                      isNextPick: nextPick != null &&
+                          nextPick['name'] == t['name'] &&
+                          !(hasCurrent && t['name'] == current),
+                      selectable: canPick &&
+                          isTechnicianAssignable(allData, t) &&
+                          !(hasCurrent && t['name'] == current),
+                      onTap: () => setState(() {
+                        final picked = t['name'] as String;
+                        _reportedKey = null;
+                        if (nextPick != null && nextPick['name'] == picked) {
+                          // Same as the queue's suggestion: not an override.
+                          _manualName = null;
+                          if (hasCurrent) _reassigning = true;
+                        } else {
+                          _manualName = picked;
+                        }
+                      }),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                if (isManual)
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _manualName = null;
+                      _reportedKey = null;
+                    }),
+                    child: const Text('Back to the queue pick'),
+                  ),
+              ],
             );
           },
         );
@@ -882,9 +1015,10 @@ Widget _buildStatusBadge(String status) {
         borderRadius: BorderRadius.circular(20),
       ),
       child: Text(
-        AppConstants.displayLabel(status),
+        AppConstants.displayLabel(status).toUpperCase(),
         style: TextStyle(
           fontSize: 14,
+          letterSpacing: 0.6,
           fontWeight: FontWeight.w700,
           color: colors.$2,
         ),
@@ -958,13 +1092,23 @@ class _PartsDecisionPanelState extends State<_PartsDecisionPanel> {
             .collection('shopSettings')
             .doc('config')
             .get();
-        await SmsService().sendPartsDecisionRequestSms(
+        final smsSent = await SmsService().sendPartsDecisionRequestSms(
           shopName: shopDoc.data()?['shopName'] as String? ?? 'RepairTrack',
           contactNumber: reqData?['contactNumber'] as String? ?? '',
           trackingId: reqData?['trackingId'] as String? ?? '',
           applianceType: reqData?['applianceType'] as String? ?? 'appliance',
           partDetails: _detailsController.text,
         );
+        if (!smsSent && SmsService.lastFailure != null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                  'Saved, but the SMS was not sent: ${SmsService.lastFailure}'),
+              backgroundColor: const Color(0xFFB45309),
+              duration: const Duration(seconds: 8),
+            ),
+          );
+        }
         final customerId = reqData?['customerId'] as String?;
         if (customerId != null && customerId.isNotEmpty) {
           await FirestoreService().createNotification(
@@ -1139,10 +1283,7 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
 
   int? _warrantyMonths = 2;
   final TextEditingController _warrantyTermsController =
-      TextEditingController(
-    text: 'Covers the same issue that was repaired. Does not cover new '
-        'damage or misuse.',
-  );
+      TextEditingController(text: AppConstants.defaultWarrantyPolicy);
 
   static const Map<String, List<String>> _nextStatusOptions = {
     'Accepted': ['On-Site', 'Tech Visit'],
@@ -1179,6 +1320,30 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
     _selectedStatus = _availableStatuses.first;
     _selectedTechnician = widget.currentTechnician;
     _scheduledDateTime = widget.initialScheduledDate;
+    _loadWarrantyPolicy();
+  }
+
+  // Prefill the warranty terms with the shop's own policy
+  // (Settings > Shop Info > Warranty Policy). Admin can still edit it per repair.
+  Future<void> _loadWarrantyPolicy() async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('shopSettings')
+          .doc('config')
+          .get()
+          .timeout(const Duration(seconds: 8));
+      final data = doc.data();
+      if (data == null || !data.containsKey('warrantyPolicy') || !mounted) {
+        return;
+      }
+      // Only replace the starting text, never what Admin already typed.
+      if (_warrantyTermsController.text == AppConstants.defaultWarrantyPolicy) {
+        _warrantyTermsController.text =
+            ((data['warrantyPolicy'] as String?) ?? '').trim();
+      }
+    } catch (_) {
+      // Keep the default text.
+    }
   }
 
   @override
@@ -1338,6 +1503,7 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
               '${_noteController.text.trim().isEmpty ? '' : ' ${_noteController.text.trim()}'}'
           : _noteController.text;
 
+      ApplianceService.lastError = null;
       await _firestoreService.updateRepairStatus(
         docId: widget.docId,
         trackingId: widget.trackingId,
@@ -1355,6 +1521,19 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
             ? _warrantyTermsController.text
             : null,
       );
+
+      // The status is saved. If the QR / appliance history could not be
+      // updated, say so (it used to fail silently).
+      if (ApplianceService.lastError != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Saved, but the appliance history could not be '
+                'updated: ${ApplianceService.lastError}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 9),
+          ),
+        );
+      }
 
       // Move technicians in the assignment queue (new / changed technician)
       if (_selectedTechnician != null &&
@@ -1379,7 +1558,7 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
           .get();
       final shopName = shopInfoDoc.data()?['shopName'] ?? 'RepairTrack';
 
-      await _smsService.sendStatusUpdateSms(
+      final smsSent = await _smsService.sendStatusUpdateSms(
         shopName: shopName,
         contactNumber: widget.contactNumber,
         trackingId: widget.trackingId,
@@ -1389,6 +1568,18 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
         technician: _selectedTechnician,
         scheduledDate: _scheduleRequired ? _scheduledDateTime : null,
       );
+
+      // Never let a failed SMS go unnoticed (e.g. SMS credits used up).
+      if (!smsSent && SmsService.lastFailure != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+                'Saved, but the SMS was not sent: ${SmsService.lastFailure}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 8),
+          ),
+        );
+      }
 
       if (_selectedStatus == 'Completed') {
         try {
@@ -1976,6 +2167,10 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
   }
 }
 
+// STEP 1 of the new flow: Review. Admin only decides Accept or Decline here.
+// Nothing about On-Site / Tech Visit, the schedule or the technician is asked
+// in this step any more. That happens in step 2 (_ScheduleAssignSheet), after
+// the request is Accepted.
 class _ReviewRequestSheet extends StatefulWidget {
   final String docId;
   final String trackingId;
@@ -2006,11 +2201,6 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
   final SmsService _smsService = SmsService();
   final TextEditingController _noteController = TextEditingController();
   bool _isSubmitting = false;
-  String? _selectedTechnician;
-  String? _selectedTechnicianId;
-  bool _assignedManually = false; // Admin overrode the queue pick
-  // 'shop' = customer brings the appliance in, 'home' = technician visits
-  String _serviceMode = 'shop';
 
   @override
   void dispose() {
@@ -2019,23 +2209,12 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
   }
 
   Future<void> _decide(String newStatus) async {
+    final messenger = ScaffoldMessenger.of(context);
+
     if (newStatus == 'Declined' && _noteController.text.trim().isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
+      messenger.showSnackBar(
         const SnackBar(
           content: Text('Enter a reason for declining.'),
-          backgroundColor: Colors.red,
-        ),
-      );
-      return;
-    }
-
-    // Accept now assigns a technician in the same step — no more
-    // separate "Requests" then "Assign" trip. The job goes straight
-    // into that technician's queue as soon as it's accepted.
-    if (newStatus == 'Accepted' && _selectedTechnician == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No technician is clocked in and available. Technicians must Clock In first.'),
           backgroundColor: Colors.red,
         ),
       );
@@ -2045,22 +2224,14 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
     setState(() => _isSubmitting = true);
 
     try {
+      // Accept / Decline only. The technician and the schedule are set
+      // later, in "Set schedule and technician".
       await _firestoreService.updateRepairStatus(
         docId: widget.docId,
         trackingId: widget.trackingId,
         newStatus: newStatus,
         note: _noteController.text,
-        assignedTechnician:
-            newStatus == 'Accepted' ? _selectedTechnician : null,
-        assignedTechnicianUid:
-            newStatus == 'Accepted' ? _selectedTechnicianId : null,
-        serviceMode: newStatus == 'Accepted' ? _serviceMode : null,
-        assignedManually: newStatus == 'Accepted' && _assignedManually,
       );
-
-      if (newStatus == 'Accepted' && _selectedTechnician != null) {
-        await _advanceTechnicianQueue(assignedName: _selectedTechnician!);
-      }
 
       final shopInfoDoc = await FirebaseFirestore.instance
           .collection('shopSettings')
@@ -2068,16 +2239,26 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
           .get();
       final shopName = shopInfoDoc.data()?['shopName'] ?? 'RepairTrack';
 
-      await _smsService.sendStatusUpdateSms(
+      final smsSent = await _smsService.sendStatusUpdateSms(
         shopName: shopName,
         contactNumber: widget.contactNumber,
         trackingId: widget.trackingId,
         applianceType: widget.applianceType,
         newStatus: newStatus,
         note: _noteController.text,
-        technician: newStatus == 'Accepted' ? _selectedTechnician : null,
-        serviceMode: newStatus == 'Accepted' ? _serviceMode : null,
       );
+
+      // Never let a failed SMS go unnoticed (e.g. SMS credits used up).
+      if (!smsSent && SmsService.lastFailure != null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+                'Saved, but the SMS was not sent: ${SmsService.lastFailure}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 8),
+          ),
+        );
+      }
 
       if (newStatus == 'Accepted') {
         try {
@@ -2092,8 +2273,8 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
               recipientId: customerId,
               title: 'Repair request accepted',
               body: 'Your ${widget.applianceType} '
-                  '(ID: ${widget.trackingId}) was accepted'
-                  '${_selectedTechnician != null ? ' and assigned to $_selectedTechnician' : ''}.',
+                  '(ID: ${widget.trackingId}) was accepted. '
+                  'We will send you the schedule soon.',
               trackingId: widget.trackingId,
             );
           }
@@ -2102,42 +2283,14 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
         }
       }
 
-      // Best-effort alert to the assigned technician — phoneNumber is
-      // an optional field on their technicians/ doc, so this is
-      // skipped quietly (not an error) when it isn't on file, and a
-      // failure here never blocks the acceptance itself from saving.
-      if (newStatus == 'Accepted' && _selectedTechnicianId != null) {
-        try {
-          final techDoc = await FirebaseFirestore.instance
-              .collection('technicians')
-              .doc(_selectedTechnicianId)
-              .get();
-          final techPhone = techDoc.data()?['phoneNumber'] as String? ?? '';
-          await _smsService.sendJobAssignedSms(
-            technicianPhoneNumber: techPhone,
-            technicianName: _selectedTechnician ?? '',
-            trackingId: widget.trackingId,
-            applianceType: widget.applianceType,
-          );
-          await _firestoreService.createNotification(
-            recipientType: 'technician',
-            recipientId: _selectedTechnicianId,
-            title: 'New job assigned',
-            body: '${widget.applianceType} (ID: ${widget.trackingId})',
-            trackingId: widget.trackingId,
-          );
-        } catch (_) {
-          // Non-fatal — the assignment itself already saved successfully.
-        }
-      }
-
       if (mounted) {
         Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
+        messenger.showSnackBar(
           SnackBar(
             content: Text(
               newStatus == 'Accepted'
-                  ? 'Request accepted, assigned to $_selectedTechnician, and customer notified.'
+                  ? 'Request accepted and customer notified. Next: tap '
+                      '"Set schedule and technician" in the Accepted tab.'
                   : 'Request declined and customer notified.',
             ),
             backgroundColor: newStatus == 'Accepted'
@@ -2147,15 +2300,13 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
         );
       }
     } catch (e) {
-      setState(() => _isSubmitting = false);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Error: ${e.toString()}'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      if (mounted) setState(() => _isSubmitting = false);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Error: ${e.toString()}'),
+          backgroundColor: Colors.red,
+        ),
+      );
     }
   }
 
@@ -2327,62 +2478,36 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
                 ],
               ),
 
-              const SizedBox(height: 16),
-              const Text('Service Type',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF374151))),
+              // What happens next (the schedule and technician come after
+              // the request is accepted).
               const SizedBox(height: 4),
-              const Text(
-                'On-Site = customer brings the appliance to the shop. '
-                'Tech Visit = technician goes to the customer\'s address.',
-                style: TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
-              ),
-              const SizedBox(height: 6),
-              SizedBox(
+              Container(
                 width: double.infinity,
-                child: SegmentedButton<String>(
-                  showSelectedIcon: false,
-                  segments: const [
-                    ButtonSegment(
-                      value: 'shop',
-                      icon: Icon(Icons.store_outlined, size: 18),
-                      label: Text('On-Site'),
-                    ),
-                    ButtonSegment(
-                      value: 'home',
-                      icon: Icon(Icons.home_outlined, size: 18),
-                      label: Text('Tech Visit'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF9FAFB),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFE5E7EB)),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.info_outline,
+                        size: 16, color: Color(0xFF6B7280)),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Step 1 of 2. Accept or decline this request. After '
+                        'you accept, open it in the Accepted tab and tap '
+                        '"Set schedule and technician".',
+                        style: TextStyle(
+                            fontSize: 12,
+                            height: 1.35,
+                            color: Color(0xFF4B5563)),
+                      ),
                     ),
                   ],
-                  selected: {_serviceMode},
-                  onSelectionChanged: (v) =>
-                      setState(() => _serviceMode = v.first),
                 ),
-              ),
-
-              const SizedBox(height: 16),
-              const Text('Technician (assigned by queue)',
-                  style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF374151))),
-              const SizedBox(height: 4),
-              const Text(
-                'The next available technician in the queue gets the job '
-                'automatically.',
-                style: TextStyle(fontSize: 11.5, color: Color(0xFF6B7280)),
-              ),
-              const SizedBox(height: 6),
-              _TechnicianPickerField(
-                initialTechnician: _selectedTechnician,
-                applianceType: widget.applianceType,
-                onChanged: (name, id, manual) {
-                  _selectedTechnician = name;
-                  _selectedTechnicianId = id;
-                  _assignedManually = manual;
-                },
               ),
 
               const SizedBox(height: 16),
@@ -2448,12 +2573,557 @@ class _ReviewRequestSheetState extends State<_ReviewRequestSheet> {
                                 strokeWidth: 2,
                               ),
                             )
-                          : const Text('Accepted'),
+                          : const Text('Accept'),
                     ),
                   ),
                 ],
               ),
               const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// STEP 2 of the new flow: after a request is Accepted, Admin picks
+// On-Site (customer brings the appliance) or Tech Visit (technician goes to
+// the customer), the day and time, and the technician. Only then is the
+// schedule SMS sent and the ticket moved to On-Site / Tech Visit.
+class _ScheduleAssignSheet extends StatefulWidget {
+  final String docId;
+  final String trackingId;
+  final String name;
+  final String contactNumber;
+  final String address;
+  final String applianceType;
+
+  /// Technician already on the request (old requests only). Stays selected
+  /// until Admin reassigns.
+  final String? currentTechnician;
+
+  /// 'shop' or 'home' when the request already has one.
+  final String? initialServiceMode;
+
+  const _ScheduleAssignSheet({
+    required this.docId,
+    required this.trackingId,
+    required this.name,
+    required this.contactNumber,
+    required this.address,
+    required this.applianceType,
+    this.currentTechnician,
+    this.initialServiceMode,
+  });
+
+  @override
+  State<_ScheduleAssignSheet> createState() => _ScheduleAssignSheetState();
+}
+
+class _ScheduleAssignSheetState extends State<_ScheduleAssignSheet> {
+  final FirestoreService _firestoreService = FirestoreService();
+  final SmsService _smsService = SmsService();
+  final TextEditingController _noteController = TextEditingController();
+  bool _isSubmitting = false;
+
+  // 'shop' = On-Site (customer brings the appliance),
+  // 'home' = Tech Visit (technician goes to the customer's address)
+  String _serviceMode = 'shop';
+  DateTime? _when;
+  String? _selectedTechnician;
+  String? _selectedTechnicianId;
+  bool _assignedManually = false; // Admin overrode the queue pick
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialServiceMode == 'home' ||
+        widget.initialServiceMode == 'shop') {
+      _serviceMode = widget.initialServiceMode!;
+    }
+  }
+
+  @override
+  void dispose() {
+    _noteController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _confirm() async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    if (_when == null) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(_serviceMode == 'home'
+              ? 'Pick the day and time of the technician visit.'
+              : 'Pick the day and time the customer will bring the '
+                  'appliance.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+    if (_selectedTechnician == null) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('No technician is clocked in and available. '
+              'Technicians must Clock In first.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isSubmitting = true);
+
+    final isHome = _serviceMode == 'home';
+    final when = _when!;
+    final tech = _selectedTechnician!;
+    final techId = _selectedTechnicianId;
+    // The ticket moves from Accepted to On-Site / Tech Visit.
+    final newStatus =
+        isHome ? AppConstants.statusTechVisit : AppConstants.statusOnSite;
+
+    try {
+      ApplianceService.lastError = null;
+      await _firestoreService.updateRepairStatus(
+        docId: widget.docId,
+        trackingId: widget.trackingId,
+        newStatus: newStatus,
+        note: _noteController.text,
+        assignedTechnician: tech,
+        assignedTechnicianUid: techId,
+        // Tech Visit uses scheduledDate (shows in the schedule screens);
+        // On-Site uses bringInDate (kept separate on purpose).
+        scheduledDate: isHome ? when : null,
+        bringInDate: isHome ? null : when,
+        serviceMode: _serviceMode,
+        assignedManually: _assignedManually,
+        reassignedFrom: (widget.currentTechnician != null &&
+                widget.currentTechnician!.isNotEmpty &&
+                widget.currentTechnician != tech)
+            ? widget.currentTechnician
+            : null,
+      );
+
+      // The status is saved. If the QR / appliance history could not be
+      // updated, say so (it used to fail silently).
+      if (ApplianceService.lastError != null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('Saved, but the appliance history could not be '
+                'updated: ${ApplianceService.lastError}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 9),
+          ),
+        );
+      }
+
+      // Keep the technician queue fair (best-effort).
+      await _advanceTechnicianQueue(
+        assignedName: tech,
+        previousName: (widget.currentTechnician != null &&
+                widget.currentTechnician!.isNotEmpty &&
+                widget.currentTechnician != tech)
+            ? widget.currentTechnician
+            : null,
+      );
+
+      // QR flag is set when a ticket goes to Tech Visit (as before).
+      if (isHome) {
+        try {
+          await FirebaseFirestore.instance
+              .collection('repairRequests')
+              .doc(widget.docId)
+              .set({'hasQrCode': true}, SetOptions(merge: true));
+        } catch (_) {
+          // Non-fatal.
+        }
+      }
+
+      final shopInfoDoc = await FirebaseFirestore.instance
+          .collection('shopSettings')
+          .doc('config')
+          .get();
+      final shopName = shopInfoDoc.data()?['shopName'] ?? 'RepairTrack';
+
+      // The schedule SMS goes out only now.
+      final smsSent = await _smsService.sendStatusUpdateSms(
+        shopName: shopName,
+        contactNumber: widget.contactNumber,
+        trackingId: widget.trackingId,
+        applianceType: widget.applianceType,
+        newStatus: newStatus,
+        note: _noteController.text,
+        technician: tech,
+        scheduledDate: isHome ? when : null,
+        bringInDate: isHome ? null : when,
+        serviceMode: _serviceMode,
+      );
+
+      // Never let a failed SMS go unnoticed (e.g. SMS credits used up).
+      if (!smsSent && SmsService.lastFailure != null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+                'Saved, but the SMS was not sent: ${SmsService.lastFailure}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 8),
+          ),
+        );
+      }
+
+      final whenLabel = ShopSchedule.bringInLabel(when);
+
+      // In-app notification for the customer (best-effort).
+      try {
+        final reqDoc = await FirebaseFirestore.instance
+            .collection('repairRequests')
+            .doc(widget.docId)
+            .get();
+        final customerId = reqDoc.data()?['customerId'] as String?;
+        if (customerId != null && customerId.isNotEmpty) {
+          await _firestoreService.createNotification(
+            recipientType: 'customer',
+            recipientId: customerId,
+            title: isHome ? 'Technician visit scheduled' : 'Bring-in schedule',
+            body: isHome
+                ? 'Technician $tech will visit you on $whenLabel '
+                    '(ID: ${widget.trackingId}).'
+                : 'Please bring your ${widget.applianceType} to the shop on '
+                    '$whenLabel (ID: ${widget.trackingId}).',
+            trackingId: widget.trackingId,
+          );
+        }
+      } catch (_) {
+        // Non-fatal.
+      }
+
+      // Alert to the assigned technician. A missing phone number is skipped
+      // quietly, and a failure here never blocks the schedule from saving.
+      if (techId != null) {
+        try {
+          final techDoc = await FirebaseFirestore.instance
+              .collection('technicians')
+              .doc(techId)
+              .get();
+          final techPhone = techDoc.data()?['phoneNumber'] as String? ?? '';
+          await _smsService.sendJobAssignedSms(
+            technicianPhoneNumber: techPhone,
+            technicianName: tech,
+            trackingId: widget.trackingId,
+            applianceType: widget.applianceType,
+            scheduledNote:
+                '${isHome ? 'Tech Visit' : 'On-Site'}: $whenLabel.',
+          );
+          await _firestoreService.createNotification(
+            recipientType: 'technician',
+            recipientId: techId,
+            title: 'New job assigned',
+            body: '${widget.applianceType} (ID: ${widget.trackingId}) - '
+                '${isHome ? 'Tech Visit' : 'On-Site'} on $whenLabel',
+            trackingId: widget.trackingId,
+          );
+        } catch (_) {
+          // Non-fatal.
+        }
+      }
+
+      if (mounted) {
+        Navigator.pop(context);
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text('Scheduled ${isHome ? 'Tech Visit' : 'On-Site'} '
+                'for $whenLabel with $tech. Customer notified.'),
+            backgroundColor: const Color(0xFF166534),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _isSubmitting = false);
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Error: ${e.toString()}'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  // Big tappable card for On-Site / Tech Visit.
+  Widget _modeCard({
+    required String value,
+    required IconData icon,
+    required String title,
+    required String description,
+  }) {
+    final selected = _serviceMode == value;
+    return Expanded(
+      child: Material(
+        color: selected ? Colors.black : Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: _isSubmitting
+              ? null
+              : () => setState(() => _serviceMode = value),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: selected ? Colors.black : const Color(0xFFD1D5DB),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(icon,
+                    size: 22,
+                    color: selected ? Colors.white : Colors.black),
+                const SizedBox(height: 6),
+                Text(title,
+                    style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: selected ? Colors.white : Colors.black)),
+                const SizedBox(height: 2),
+                Text(description,
+                    style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.3,
+                        color: selected
+                            ? Colors.white70
+                            : const Color(0xFF6B7280))),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionTitle(String number, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          Container(
+            width: 22,
+            height: 22,
+            alignment: Alignment.center,
+            decoration: const BoxDecoration(
+                color: Colors.black, shape: BoxShape.circle),
+            child: Text(number,
+                style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white)),
+          ),
+          const SizedBox(width: 8),
+          Text(text,
+              style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF111827))),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isHome = _serviceMode == 'home';
+
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.2),
+              blurRadius: 30,
+              offset: const Offset(0, 12),
+            ),
+          ],
+        ),
+        padding: const EdgeInsets.all(20),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: statusColors('Accepted').$1,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      'Accepted - Step 2 of 2',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: statusColors('Accepted').$2,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () => Navigator.of(context).pop(),
+                    customBorder: const CircleBorder(),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.close,
+                          size: 20, color: Color(0xFF6B7280)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'Set schedule and technician - ${widget.trackingId}',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF111827),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${widget.name}  •  ${widget.applianceType}',
+                style: const TextStyle(
+                    fontSize: 12.5, color: Color(0xFF6B7280)),
+              ),
+              const SizedBox(height: 18),
+
+              // 1) Service type
+              _sectionTitle('1', 'Service type'),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _modeCard(
+                    value: 'shop',
+                    icon: Icons.store_outlined,
+                    title: 'On-Site',
+                    description: 'Customer brings the appliance to the shop.',
+                  ),
+                  const SizedBox(width: 10),
+                  _modeCard(
+                    value: 'home',
+                    icon: Icons.home_outlined,
+                    title: 'Tech Visit',
+                    description:
+                        'Technician goes to the customer\'s address.',
+                  ),
+                ],
+              ),
+              if (isHome && widget.address.trim().isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.location_on_outlined,
+                        size: 15, color: Color(0xFF6B7280)),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(widget.address,
+                          style: const TextStyle(
+                              fontSize: 12, color: Color(0xFF6B7280))),
+                    ),
+                  ],
+                ),
+              ],
+
+              // 2) Day and time
+              const SizedBox(height: 20),
+              _sectionTitle('2', isHome ? 'Visit day and time' : 'Bring-in day and time'),
+              SchedulePicker(
+                dayTitle: isHome ? 'Visit day' : 'Bring-in day',
+                onChanged: (d) {
+                  // No setState needed: only read when Admin confirms.
+                  _when = d;
+                },
+              ),
+
+              // 3) Technician
+              const SizedBox(height: 20),
+              _sectionTitle('3', 'Technician'),
+              _TechnicianPickerField(
+                initialTechnician: widget.currentTechnician,
+                allowReassign: true,
+                applianceType: widget.applianceType,
+                onChanged: (name, id, manual) {
+                  _selectedTechnician = name;
+                  _selectedTechnicianId = id;
+                  _assignedManually = manual;
+                },
+              ),
+
+              const SizedBox(height: 14),
+              const Text('Remarks (optional)',
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF374151))),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _noteController,
+                maxLines: 2,
+                decoration: InputDecoration(
+                  hintText: 'Optional note added to the customer\'s text',
+                  filled: true,
+                  fillColor: const Color(0xFFF9FAFB),
+                  contentPadding: const EdgeInsets.all(12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: const BorderSide(color: Color(0xFFE5E7EB)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: _isSubmitting ? null : _confirm,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF2563EB),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: _isSubmitting
+                      ? const SizedBox(
+                          height: 20,
+                          width: 20,
+                          child: CircularProgressIndicator(
+                            color: Colors.white,
+                            strokeWidth: 2,
+                          ),
+                        )
+                      : const Text('Confirm and text the customer'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'The customer gets the schedule by SMS and in the app. The '
+                'technician is notified too.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11, color: Color(0xFF9CA3AF)),
+              ),
+              const SizedBox(height: 4),
             ],
           ),
         ),
@@ -2480,10 +3150,12 @@ class _QrCodeDialogState extends State<_QrCodeDialog> {
   double _sizeMm = 50; // sticker width
   late Future<QrSticker> _stickerFuture;
 
-  String get _qrData => 'repairtrack://track/${widget.trackingId}';
+  // The sticker belongs to the appliance, not to one request, so it stays
+  // valid for every future repair of the same appliance.
+  String? _applianceId;
 
   String get _fileName =>
-      'QR_Sticker_${widget.trackingId}_${_sizeMm.round()}mm.png';
+      'QR_Sticker_${_applianceId ?? widget.trackingId}_${_sizeMm.round()}mm.png';
 
   @override
   void initState() {
@@ -2491,12 +3163,32 @@ class _QrCodeDialogState extends State<_QrCodeDialog> {
     _stickerFuture = _renderSticker();
   }
 
-  // Print-ready sticker at an exact size (mm) and 600 DPI
-  Future<QrSticker> _renderSticker() => renderQrSticker(
-        data: _qrData,
-        trackingId: widget.trackingId,
-        widthMm: _sizeMm,
-      );
+  // Print-ready sticker at an exact size (mm) and 600 DPI.
+  // Older requests without an appliance ID get one created here.
+  Future<QrSticker> _renderSticker() async {
+    if (_applianceId == null) {
+      _applianceId =
+          await ApplianceService().syncHistoryForRequest(widget.trackingId);
+      // Refresh the ID shown in the dialog header (only after the await).
+      if (mounted) setState(() {});
+      if (ApplianceService.lastError != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('The appliance history could not be updated: '
+                '${ApplianceService.lastError}'),
+            backgroundColor: const Color(0xFFB45309),
+            duration: const Duration(seconds: 8),
+          ),
+        );
+      }
+    }
+    final id = _applianceId!;
+    return renderQrSticker(
+      data: ApplianceService.qrLink(id),
+      trackingId: id,
+      widthMm: _sizeMm,
+    );
+  }
 
   Future<void> _run(Future<void> Function(QrSticker sticker) action) async {
     setState(() => _busy = true);
@@ -2520,7 +3212,7 @@ class _QrCodeDialogState extends State<_QrCodeDialog> {
   Future<void> _shareFile(QrSticker sticker) {
     return Share.shareXFiles(
       [XFile.fromData(sticker.png, name: _fileName, mimeType: 'image/png')],
-      text: 'RepairTrack QR sticker — ${widget.trackingId}',
+      text: 'RepairTrack QR sticker — ${_applianceId ?? widget.trackingId}',
     );
   }
 
@@ -2562,7 +3254,7 @@ class _QrCodeDialogState extends State<_QrCodeDialog> {
               textAlign: TextAlign.center,
             ),
             Text(
-              widget.trackingId,
+              _applianceId ?? widget.trackingId,
               style: const TextStyle(
                 fontSize: 12,
                 letterSpacing: 1,

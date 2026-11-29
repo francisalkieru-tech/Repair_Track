@@ -7,11 +7,45 @@ import '../../services/auth_service.dart';
 import 'repair_request_screen.dart';
 import 'repair_history_screen.dart';
 import '../../utils/colors.dart';
+import '../../utils/constants.dart';
 import '../../utils/ui_widgets.dart';
 import '../../widget/notification_bell.dart';
+import '../../widget/shop_closed_notice.dart';
 
-const String _kShopSmsNumber = '+639273919370';
-const String _kShopFacebookUrl = 'https://www.facebook.com/share/19L7Qf7xzh/';
+// Contact options shown in "Need Help?". An empty value hides that option.
+class _HelpContacts {
+  final String sms;
+  final String facebook;
+  const _HelpContacts({required this.sms, required this.facebook});
+
+  static const defaults = _HelpContacts(
+    sms: AppConstants.defaultSupportSms,
+    facebook: AppConstants.defaultFacebookUrl,
+  );
+}
+
+// Reads the contacts Admin set in Settings. Falls back to the defaults when
+// a value was never set (or cannot be read), so the sheet always works.
+Future<_HelpContacts> _loadHelpContacts() async {
+  try {
+    final doc = await FirebaseFirestore.instance
+        .collection('shopSettings')
+        .doc('config')
+        .get()
+        .timeout(const Duration(seconds: 8));
+    final data = doc.data();
+    if (data == null) return _HelpContacts.defaults;
+    String pick(String key, String fallback) => data.containsKey(key)
+        ? ((data[key] as String?) ?? '').trim()
+        : fallback;
+    return _HelpContacts(
+      sms: pick('supportSmsNumber', AppConstants.defaultSupportSms),
+      facebook: pick('facebookUrl', AppConstants.defaultFacebookUrl),
+    );
+  } catch (_) {
+    return _HelpContacts.defaults;
+  }
+}
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback? onGoToRepairTab;
@@ -99,7 +133,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 12),
+
+              // Shop closed today (weekly day off, closed date or sudden
+              // closure set by Admin)
+              const ShopClosedNotice(bottomGap: 12),
+              const SizedBox(height: 12),
 
               const _SectionHeader('Your Repair Summary'),
               const SizedBox(height: 12),
@@ -275,15 +314,15 @@ class _HomeScreenState extends State<HomeScreen> {
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.white,
-      barrierColor: Colors.black.withValues(alpha: 0.3),
+      barrierColor: Colors.black.withValues(alpha: 0.25),
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (context) {
         return BackdropFilter(
-          // Softer backdrop blur for the Need Help sheet (was sigma 4, too heavy).
-          filter: ImageFilter.blur(sigmaX: 1.5, sigmaY: 1.5),
+          // Very light backdrop blur for the Need Help sheet (was 4, then 1.5).
+          filter: ImageFilter.blur(sigmaX: 0.6, sigmaY: 0.6),
           child: SafeArea(
             child: Padding(
               padding:
@@ -321,26 +360,52 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   const SizedBox(height: 20),
 
-                  // Option 1: Message via SMS
-                  _HelpOptionTile(
-                    icon: Icons.sms_outlined,
-                    label: 'Message via SMS',
-                    subtitle: _kShopSmsNumber,
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _launchSms(context, _kShopSmsNumber);
-                    },
-                  ),
-                  const SizedBox(height: 10),
+                  // Contacts come from Settings (Admin can change them)
+                  FutureBuilder<_HelpContacts>(
+                    future: _loadHelpContacts(),
+                    initialData: _HelpContacts.defaults,
+                    builder: (context, snapshot) {
+                      final contacts = snapshot.data ?? _HelpContacts.defaults;
+                      return Column(
+                        children: [
+                          // Option 1: Message via SMS
+                          if (contacts.sms.isNotEmpty) ...[
+                            _HelpOptionTile(
+                              icon: Icons.sms_outlined,
+                              label: 'Message via SMS',
+                              subtitle: contacts.sms,
+                              onTap: () async {
+                                Navigator.pop(context);
+                                await _launchSms(context, contacts.sms);
+                              },
+                            ),
+                            const SizedBox(height: 10),
+                          ],
 
-                  // Option 2: Visit Facebook Page
-                  _HelpOptionTile(
-                    icon: Icons.facebook_outlined,
-                    label: 'Visit our Facebook Page',
-                    subtitle: 'Message us on Facebook',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _launchFacebook(context, _kShopFacebookUrl);
+                          // Option 2: Visit Facebook Page
+                          if (contacts.facebook.isNotEmpty)
+                            _HelpOptionTile(
+                              icon: Icons.facebook_outlined,
+                              label: 'Visit our Facebook Page',
+                              subtitle: 'Message us on Facebook',
+                              onTap: () async {
+                                Navigator.pop(context);
+                                await _launchFacebook(
+                                    context, contacts.facebook);
+                              },
+                            ),
+
+                          // Both cleared by Admin
+                          if (contacts.sms.isEmpty && contacts.facebook.isEmpty)
+                            const Text(
+                              'Please visit the shop for help.',
+                              style: TextStyle(
+                                fontSize: AppColors.fontLabel,
+                                color: AppColors.textGray,
+                              ),
+                            ),
+                        ],
+                      );
                     },
                   ),
                 ],
@@ -361,7 +426,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _launchFacebook(BuildContext context, String url) async {
-    final uri = Uri.parse(url);
+    final uri = Uri.parse(
+        url.startsWith('http://') || url.startsWith('https://')
+            ? url
+            : 'https://$url');
     final launched = await launchUrl(
       uri,
       mode: LaunchMode.externalApplication,

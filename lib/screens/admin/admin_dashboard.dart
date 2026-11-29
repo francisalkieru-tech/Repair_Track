@@ -45,7 +45,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   static const _sections = [
     _NavItem('Dashboard', Icons.dashboard_rounded),
-    _NavItem('Repair Request', Icons.assignment_rounded),
+    _NavItem('Requested Repair', Icons.assignment_rounded),
     _NavItem('Completed', Icons.check_circle_outline_rounded),
     _NavItem('Technicians', Icons.engineering_rounded),
     _NavItem('Schedule', Icons.calendar_month_rounded),

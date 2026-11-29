@@ -4,8 +4,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
-/// Print-ready QR sticker: QR code + "Scan to view the full Service Record"
-/// caption + ticket ID, drawn at an exact physical size (mm) and 600 DPI so it
+/// Print-ready QR sticker: QR code + "Scan to view repair history"
+/// caption + appliance ID, drawn at an exact physical size (mm) and 600 DPI so it
 /// prints sharp and at the right size on sticker paper.
 class QrSticker {
   final Uint8List png;
@@ -26,7 +26,7 @@ const List<(String, double)> kQrStickerSizes = [
   ('Large', 70),
 ];
 
-const String kQrStickerCaption = 'Scan to view the full Service Record';
+const String kQrStickerCaption = 'Scan to view repair history';
 
 Future<QrSticker> renderQrSticker({
   required String data,

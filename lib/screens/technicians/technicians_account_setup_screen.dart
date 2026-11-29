@@ -44,11 +44,20 @@ class _TechnicianAccountSetupScreenState
       _errorMessage = null;
     });
 
-    final result = await _authService.verifyInviteAndCreateAccount(
-      email: _emailController.text.trim(),
-      inviteCode: _codeController.text.trim().toUpperCase(),
-      password: _passwordController.text,
-    );
+    final result = await _authService
+        .verifyInviteAndCreateAccount(
+          email: _emailController.text.trim(),
+          inviteCode: _codeController.text.trim().toUpperCase(),
+          password: _passwordController.text,
+        )
+        .timeout(
+          const Duration(seconds: 60),
+          onTimeout: () => {
+            'success': false,
+            'error': 'This is taking too long. Check your internet and try '
+                'again. If you already got an account email, just try once more.',
+          },
+        );
 
     if (!mounted) return;
     setState(() => _isSaving = false);

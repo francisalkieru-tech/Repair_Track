@@ -5,6 +5,7 @@ import 'firebase_options.dart';
 import 'screens/auth/auth_gate.dart';
 import 'screens/tracking/tracking_screen.dart';
 import 'screens/tracking/service_history_screen.dart';
+import 'screens/tracking/appliance_history_screen.dart';
 import 'services/firestore_service.dart';
 
 void main() async {
@@ -46,6 +47,21 @@ class _MyAppState extends State<MyApp> {
   }
 
   Future<void> _handleLink(Uri uri) async {
+    // Appliance QR sticker: repairtrack://appliance/APL-XXXXXX
+    // (or https://repairtrack.app/appliance/APL-XXXXXX). Opens the
+    // appliance's repair history instead of a single request.
+    String? applianceId;
+    if (uri.scheme == 'repairtrack' && uri.host == 'appliance') {
+      applianceId = uri.path.replaceAll('/', '').toUpperCase();
+    } else if (uri.pathSegments.length >= 2 &&
+        uri.pathSegments[0] == 'appliance') {
+      applianceId = uri.pathSegments[1].toUpperCase();
+    }
+    if (applianceId != null && applianceId.isNotEmpty) {
+      _pushScreen(ApplianceHistoryScreen(applianceId: applianceId));
+      return;
+    }
+
     String? trackingId;
 
     // Format A: repairtrack://track/TRACKINGID

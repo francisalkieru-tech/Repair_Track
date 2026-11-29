@@ -25,26 +25,32 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
-            <intent-filter android:autoVerify="true">
-    <action android:name="android.intent.action.VIEW" />
-    <category android:name="android.intent.category.DEFAULT" />
-    <category android:name="android.intent.category.BROWSABLE" />
-    <data
-        android:scheme="https"
-        android:host="repair-tracker-app-e9ace.web.app"
-        android:pathPrefix="/track/" />
-</intent-filter>
 
-<!-- Para sa testing without domain verification -->
-<intent-filter>
-    <action android:name="android.intent.action.VIEW" />
-    <category android:name="android.intent.category.DEFAULT" />
-    <category android:name="android.intent.category.BROWSABLE" />
-    <data android:scheme="repairtrack" android:host="track" />
-    <data
-        android:scheme="repairtrack"
-        android:host="track" />
-</intent-filter>
+            <!-- Web links (track + appliance) on the Firebase hosting domain -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="repair-tracker-app-e9ace.web.app"
+                    android:pathPrefix="/track/" />
+                <data
+                    android:scheme="https"
+                    android:host="repair-tracker-app-e9ace.web.app"
+                    android:pathPrefix="/appliance/" />
+            </intent-filter>
+
+            <!-- QR stickers: repairtrack://track/<id> (old) and
+                 repairtrack://appliance/<id> (new). Needs both hosts so the
+                 scanner (Google Lens etc.) shows the app logo + Open. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="repairtrack" android:host="track" />
+                <data android:scheme="repairtrack" android:host="appliance" />
+            </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

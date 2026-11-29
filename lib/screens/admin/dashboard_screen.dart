@@ -1217,9 +1217,10 @@ class _TodayScheduleCard extends StatelessWidget {
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: Text(
-                        AppConstants.displayLabel(status),
+                        AppConstants.displayLabel(status).toUpperCase(),
                         style: TextStyle(
-                          fontSize: 11,
+                          fontSize: 11.5,
+                          letterSpacing: 0.5,
                           fontWeight: FontWeight.w700,
                           color: badgeColors.$2,
                         ),

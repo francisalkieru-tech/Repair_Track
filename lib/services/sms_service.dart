@@ -1,23 +1,24 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:http/http.dart' as http;
 import '../utils/constants.dart';
+import '../utils/shop_schedule.dart';
+import 'firestore_service.dart';
 
-// Tracking links in SMS use https so phones make them tappable (a custom
-// repairtrack:// link shows as plain text in most SMS apps). With Android App
-// Links set up (see hosting/README.md) tapping it opens the app directly; if
-// the app is not installed it opens a small fallback page instead.
-// To use your own domain later, change only this constant.
 const String _kTrackBaseUrl = 'https://repair-tracker-app-e9ace.web.app/track';
 String _trackLink(String trackingId) => '$_kTrackBaseUrl/$trackingId';
 
 class SmsService {
-  // SMS goes through a small Cloudflare Worker that holds the PhilSMS token
-  // as a secret, so no token lives in this app. Paste your Worker URL below
-  // (or pass --dart-define=SMS_WORKER_URL=https://...workers.dev).
-  // While it's still the placeholder, SMS stays SIMULATED (console only),
-  // so the app keeps working without it.
+  /// Short, human-readable reason the LAST SMS was not sent (null when it was
+  /// sent, or when SMS is not configured). Admin screens show it so a failed
+  /// SMS is never silent (e.g. when the SMS credits run out).
+  static String? lastFailure;
+
+  // reason -> when the Admin was last alerted (one alert per reason / 30 min)
+  static final Map<String, DateTime> _lastAlert = {};
+
   static const String _workerUrl = String.fromEnvironment(
     'SMS_WORKER_URL',
     defaultValue: 'https://sms-proxy.francisalkieru.workers.dev/',
@@ -36,18 +37,21 @@ class SmsService {
 
   /// Sends one SMS via PhilSMS. Never throws: SMS is best-effort and
   /// must not block saving a status. Returns true if PhilSMS accepted it.
+  /// When it fails, [lastFailure] says why.
   Future<bool> _send({
     required String to,
     required String message,
     required String label,
   }) async {
+    lastFailure = null;
     final number = _normalizePh(to);
     if (number.isEmpty) {
       debugPrint('[SMS SKIPPED] $label: no phone number');
+      lastFailure = 'The customer\'s phone number is missing or invalid.';
       return false;
     }
     if (!_isConfigured) {
-      debugPrint('[SMS SIMULATED] $label\nTO: $number\nMESSAGE: $message');
+      debugPrint('[SMS SIMULATED] $label');
       return false;
     }
     try {
@@ -58,6 +62,7 @@ class SmsService {
           .timeout(const Duration(seconds: 8));
       if (idToken == null) {
         debugPrint('[SMS SKIPPED] $label: not logged in');
+        lastFailure = 'You are signed out. Please sign in again.';
         return false;
       }
       final res = await http
@@ -78,23 +83,77 @@ class SmsService {
           res.statusCode < 300 &&
           !text.contains('"status":"error"');
       debugPrint('[SMS ${ok ? 'SENT' : 'FAILED ${res.statusCode}'}] $label '
-          'TO: $number ${ok ? '' : text}');
+          '${ok ? '' : text}');
+      if (!ok) {
+        final reason = _reasonFor(res.statusCode, text);
+        lastFailure = reason;
+        // A problem the shop can fix (credits, login): tell the Admin.
+        unawaited(_alertAdmin(reason, label));
+      }
       return ok;
+    } on TimeoutException {
+      // Weak or no internet: not the shop's fault, so no Admin alert.
+      debugPrint('[SMS TIMEOUT] $label');
+      lastFailure = 'No internet, or the SMS service did not answer in time.';
+      return false;
     } catch (e) {
       debugPrint('[SMS ERROR] $label: $e');
+      lastFailure = 'No internet, or the SMS service could not be reached.';
       return false;
+    }
+  }
+
+  // Turns the Worker / PhilSMS answer into a plain-language reason.
+  static String _reasonFor(int status, String body) {
+    final t = body.toLowerCase();
+    if (status == 402 ||
+        t.contains('balance') ||
+        t.contains('credit') ||
+        t.contains('insufficient') ||
+        t.contains('funds') ||
+        t.contains('quota')) {
+      return 'Out of SMS credits. Please top up your SMS account.';
+    }
+    if (status == 401 || status == 403) {
+      return 'The SMS service refused the request (login or permission problem).';
+    }
+    if (status == 429) {
+      return 'Too many SMS were sent in a short time. Please try again later.';
+    }
+    return 'The SMS service returned an error ($status).';
+  }
+
+  // In-app alert for the Admin (bell icon). At most one per reason every
+  // 30 minutes on this device, so a long outage does not flood the inbox.
+  Future<void> _alertAdmin(String reason, String label) async {
+    final last = _lastAlert[reason];
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 30)) {
+      return;
+    }
+    _lastAlert[reason] = DateTime.now();
+    try {
+      await FirestoreService()
+          .createNotification(
+            recipientType: 'admin',
+            title: 'SMS not sent',
+            body: '$reason ($label)',
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // Best-effort only.
     }
   }
 
   // Sent to the CUSTOMER right after they submit a new repair request,
   // with their tracking ID.
-  Future<void> sendRequestReceivedSms({
+  Future<bool> sendRequestReceivedSms({
     required String shopName,
     required String contactNumber,
     required String trackingId,
     required String applianceType,
   }) async {
-    await _send(
+    return _send(
       to: contactNumber,
       message: 'Hello $shopName! We have received your repair request for your '
           '$applianceType. Your tracking ID is $trackingId. '
@@ -103,7 +162,7 @@ class SmsService {
     );
   }
 
-  Future<void> sendStatusUpdateSms({
+  Future<bool> sendStatusUpdateSms({
     required String shopName, 
     required String contactNumber,
     required String trackingId,
@@ -112,6 +171,7 @@ class SmsService {
     String? note,
     String? technician,
     DateTime? scheduledDate,
+    DateTime? bringInDate, // On-Site: when the customer should bring it in
     String? serviceMode, // 'shop' = On-Site, 'home' = Tech Visit (Accepted text)
   }) async {
     final message = _buildMessage(
@@ -122,10 +182,11 @@ class SmsService {
       note: note,
       technician: technician,
       scheduledDate: scheduledDate,
+      bringInDate: bringInDate,
       serviceMode: serviceMode,
     );
 
-    await _send(
+    return _send(
       to: contactNumber,
       message: message,
       label: 'Status Update Notification',
@@ -139,7 +200,7 @@ class SmsService {
   // number doubles as the notification target. Simulated the same
   // way as sendStatusUpdateSms above (no real SMS provider wired up
   // yet — API key is still a placeholder).
-  Future<void> sendPartsDecisionAlertToShop({
+  Future<bool> sendPartsDecisionAlertToShop({
     required String shopContactNumber,
     required String trackingId,
     required String applianceType,
@@ -157,7 +218,7 @@ class SmsService {
             '$applianceType (ID: $trackingId). Source the part and move '
             'the job to "In Process" once it is ready.';
 
-    await _send(
+    return _send(
       to: shopContactNumber,
       message: message,
       label: 'Parts Decision Notification (to shop)',
@@ -172,7 +233,7 @@ class SmsService {
   // is no push-notification infrastructure (no FCM setup) in this
   // app, so this is the closest equivalent available: a message the
   // technician would see if Semaphore were actually connected.
-  Future<void> sendJobAssignedSms({
+  Future<bool> sendJobAssignedSms({
     required String technicianPhoneNumber,
     required String technicianName,
     required String trackingId,
@@ -185,7 +246,8 @@ class SmsService {
       // one) — nothing to send to, so skip rather than fail.
       debugPrint('[SMS SKIPPED] Job Assigned: no phone number on file '
           'for $technicianName');
-      return;
+      lastFailure = null; // not a failure worth warning about
+      return false;
     }
 
     final buffer = StringBuffer(
@@ -197,7 +259,7 @@ class SmsService {
     }
     buffer.write(' Open the app for the details.');
 
-    await _send(
+    return _send(
       to: technicianPhoneNumber,
       message: buffer.toString(),
       label: 'Job Assigned Notification (to technician)',
@@ -207,14 +269,14 @@ class SmsService {
   // Notifies the CUSTOMER that Admin opened the 24-hour "who supplies
   // the part" window. This is the one that matters most: without it
   // the customer only finds out by opening the app.
-  Future<void> sendPartsDecisionRequestSms({
+  Future<bool> sendPartsDecisionRequestSms({
     required String shopName,
     required String contactNumber,
     required String trackingId,
     required String applianceType,
     required String partDetails,
   }) async {
-    await _send(
+    return _send(
       to: contactNumber,
       message: '$shopName: Your $applianceType (ID: $trackingId) needs '
           '${partDetails.trim()}. Please open the app within 24 hours and '
@@ -233,6 +295,7 @@ class SmsService {
     String? note,
     String? technician,
     DateTime? scheduledDate,
+    DateTime? bringInDate,
     String? serviceMode,
   }) {
     final buffer = StringBuffer();
@@ -243,28 +306,13 @@ class SmsService {
     // Old 'In Home' / 'In Shop' values are treated as the new statuses.
     switch (AppConstants.normalizeStatus(newStatus)) {
       case 'Accepted':
+        // Step 1 only: the request is accepted. The schedule (On-Site or
+        // Tech Visit, day, time, technician) is texted in a second message.
         buffer.write(
           '$shopName: Good day! Your repair request (ID: $trackingId) for '
-          'your $applianceType has been accepted.',
+          'your $applianceType has been accepted. We will text you the '
+          'schedule soon.',
         );
-        if (serviceMode == 'home') {
-          buffer.write(
-            hasTechnician
-                ? ' Technician $technician will make a Tech Visit to your address.'
-                : ' Our technician will make a Tech Visit to your address.',
-          );
-          buffer.write(' We will text you the schedule.');
-        } else if (serviceMode == 'shop') {
-          buffer.write(' Please bring your $applianceType to the shop (On-Site).');
-          if (hasTechnician) {
-            buffer.write(' Technician $technician will assist you.');
-          }
-        } else {
-          if (hasTechnician) {
-            buffer.write(' Technician $technician will assist you.');
-          }
-          buffer.write(' We will send you the next steps shortly.');
-        }
         break;
 
       case 'Tech Visit':
@@ -285,14 +333,25 @@ class SmsService {
         break;
 
       case 'On-Site':
-        buffer.write(
-          '$shopName: We have received your $applianceType '
-          '(ID: $trackingId) on-site at the shop.',
-        );
-        if (hasTechnician) {
-          buffer.write(' Technician $technician will be checking it.');
+        // On-Site now means "scheduled to bring the appliance to the shop".
+        if (bringInDate != null) {
+          buffer.write(
+            '$shopName: Please bring your $applianceType (ID: $trackingId) '
+            'to the shop on ${ShopSchedule.bringInLabel(bringInDate)} '
+            '(On-Site).',
+          );
+          if (hasTechnician) {
+            buffer.write(' Technician $technician will assist you.');
+          }
+        } else {
+          buffer.write(
+            '$shopName: Your $applianceType (ID: $trackingId) will be '
+            'repaired on-site at the shop.',
+          );
+          if (hasTechnician) {
+            buffer.write(' Technician $technician will assist you.');
+          }
         }
-        buffer.write(' We will text you once it is ready.');
         break;
 
       case 'In Process':

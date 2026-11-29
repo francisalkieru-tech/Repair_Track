@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FilteringTextInputFormatter, LengthLimitingTextInputFormatter;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,6 +9,9 @@ import '../../utils/constants.dart';
 import '../../utils/colors.dart';
 import '../../utils/ui_widgets.dart';
 import '../../services/storage_service.dart';
+import '../../services/appliance_service.dart';
+import '../../widget/shop_closed_notice.dart';
+import '../../utils/shop_schedule.dart';
 import 'troubleshooting_screen.dart';
 
 class RepairRequestScreen extends StatefulWidget {
@@ -31,10 +35,33 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
   Uint8List? _selectedImage;
   bool _isLoading = false;
 
+  // Everything this customer had repaired (or requested) before: saved
+  // appliances plus older requests that have no appliance record yet.
+  // Picking one links the new request to the same appliance and QR sticker.
+  List<_ApplianceChoice> _choices = [];
+
+  // "Has this appliance been repaired here before?" (default: No)
+  bool _repairedBefore = false;
+  // Link to an existing appliance record (null = new appliance)
+  String? _selectedApplianceId;
+  // Old requests that have no appliance record yet (made before appliance
+  // IDs). Admin attaches those old repairs to the history when the new one
+  // is done.
+  List<String> _previousTrackingIds = [];
+  String _linkedTitle = '';
+  int _linkedRepairs = 0;
+  final _oldIdController = TextEditingController();
+  bool _lookingUp = false;
+  String? _lookupError;
+
+  bool get _isLinked =>
+      _selectedApplianceId != null || _previousTrackingIds.isNotEmpty;
+
   @override
   void initState() {
     super.initState();
     _loadCustomerInfo();
+    _loadMyAppliances();
   }
 
   Future<void> _loadCustomerInfo() async {
@@ -62,6 +89,489 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
     }
   }
 
+  Future<void> _loadMyAppliances() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    final choices = <_ApplianceChoice>[];
+    final knownIds = <String>{};
+
+    DateTime? later(DateTime? a, DateTime? b) =>
+        a == null ? b : (b == null ? a : (b.isAfter(a) ? b : a));
+
+    // 1) Saved appliance records
+    try {
+      final docs = await ApplianceService().myAppliances(uid);
+      for (final d in docs) {
+        final data = d.data();
+        DateTime? last;
+        final history = data['history'];
+        if (history is List) {
+          for (final h in history) {
+            if (h is Map && h['completedAt'] is Timestamp) {
+              last = later(last, (h['completedAt'] as Timestamp).toDate());
+            }
+          }
+        }
+        last ??= (data['createdAt'] is Timestamp)
+            ? (data['createdAt'] as Timestamp).toDate()
+            : null;
+        choices.add(_ApplianceChoice(
+          applianceId: d.id,
+          type: data['applianceType'] as String?,
+          brand: data['brand'] as String?,
+          model: data['applianceModel'] as String?,
+          repairs: (data['repairCount'] as num?)?.toInt() ?? 0,
+          last: last,
+        ));
+        knownIds.add(d.id);
+      }
+    } catch (_) {
+      // Optional: the old tracking ID field still works.
+    }
+
+    // 2) The customer's older requests (also those made before appliance
+    //    records existed), grouped per appliance.
+    try {
+      final snap = await FirebaseFirestore.instance
+          .collection('repairRequests')
+          .where('customerId', isEqualTo: uid)
+          .get()
+          .timeout(const Duration(seconds: 10));
+      final orphans = <String, _ApplianceChoice>{};
+      final legacy = <String, _ApplianceChoice>{};
+      for (final r in snap.docs) {
+        final d = r.data();
+        final status = (d['status'] as String?) ?? '';
+        if (status == AppConstants.statusDeclined) continue;
+        final applianceId = ((d['applianceId'] as String?) ?? '').trim();
+        if (applianceId.isNotEmpty && knownIds.contains(applianceId)) continue;
+
+        final created = (d['createdAt'] is Timestamp)
+            ? (d['createdAt'] as Timestamp).toDate()
+            : null;
+        final done = status == AppConstants.statusCompleted ? 1 : 0;
+        final type = d['applianceType'] as String?;
+        final brand = d['brand'] as String?;
+        final model = d['applianceModel'] as String?;
+
+        if (applianceId.isNotEmpty) {
+          // Has an appliance ID but the record could not be read
+          final c = orphans.putIfAbsent(
+              applianceId,
+              () => _ApplianceChoice(
+                  applianceId: applianceId,
+                  type: type,
+                  brand: brand,
+                  model: model));
+          c.repairs += done;
+          c.last = later(c.last, created);
+        } else {
+          final key = '${type ?? ''}|${brand ?? ''}|${model ?? ''}'
+              .toLowerCase()
+              .trim();
+          final c = legacy.putIfAbsent(
+              key,
+              () => _ApplianceChoice(
+                  type: type, brand: brand, model: model));
+          c.previousTrackingIds.add(r.id);
+          c.repairs += done;
+          c.last = later(c.last, created);
+        }
+      }
+      choices.addAll(orphans.values);
+      choices.addAll(legacy.values);
+    } catch (_) {
+      // Optional: the old tracking ID field still works.
+    }
+
+    // Newest first
+    choices.sort((a, b) => (b.last ?? DateTime(1970))
+        .compareTo(a.last ?? DateTime(1970)));
+    if (mounted) setState(() => _choices = choices);
+  }
+
+  static String _title(String? type, String? brand, String? model) => [
+        if (type != null && type.isNotEmpty) type,
+        if (brand != null && brand.isNotEmpty) brand,
+        if (model != null && model.isNotEmpty) model,
+      ].join(' · ');
+
+  // Fills the form from an appliance the customer picked or looked up.
+  // Must be called inside setState.
+  void _linkTo({
+    String? applianceId,
+    List<String> previousTrackingIds = const [],
+    String? type,
+    String? brand,
+    String? model,
+    int repairs = 0,
+  }) {
+    _selectedApplianceId = applianceId;
+    _previousTrackingIds = List<String>.of(previousTrackingIds);
+    _linkedTitle = _title(type, brand, model);
+    _linkedRepairs = repairs;
+    _selectedAppliance =
+        AppConstants.applianceTypes.contains(type) ? type : null;
+    _brandController.text = brand ?? '';
+    _modelController.text = model ?? '';
+    _lookupError = null;
+  }
+
+  // Removes the link and the details it filled in. Call inside setState.
+  void _clearLink() {
+    _selectedApplianceId = null;
+    _previousTrackingIds = [];
+    _linkedTitle = '';
+    _linkedRepairs = 0;
+    _selectedAppliance = null;
+    _brandController.clear();
+    _modelController.clear();
+    _lookupError = null;
+  }
+
+  void _setRepairedBefore(bool value) {
+    if (value == _repairedBefore) return;
+    setState(() {
+      _repairedBefore = value;
+      if (!value) _clearLink();
+    });
+  }
+
+  // Pick one of the customer's earlier appliances.
+  void _chooseAppliance(_ApplianceChoice c) {
+    setState(() => _linkTo(
+          applianceId: c.applianceId,
+          previousTrackingIds: c.previousTrackingIds,
+          type: c.type,
+          brand: c.brand,
+          model: c.model,
+          repairs: c.repairs,
+        ));
+  }
+
+  // Look up an old repair by its tracking ID and link to its appliance.
+  Future<void> _findByTrackingId() async {
+    final id = _oldIdController.text.trim().toUpperCase();
+    if (id.length != 8) {
+      setState(() =>
+          _lookupError = 'A tracking ID has 8 letters and numbers.');
+      return;
+    }
+    setState(() {
+      _lookingUp = true;
+      _lookupError = null;
+    });
+    try {
+      final reqSnap = await FirebaseFirestore.instance
+          .collection('repairRequests')
+          .doc(id)
+          .get()
+          .timeout(const Duration(seconds: 10));
+      final req = reqSnap.data();
+      if (req == null) {
+        if (mounted) {
+          setState(() => _lookupError =
+              'No repair found for that ID. Please check it and try again.');
+        }
+        return;
+      }
+
+      var applianceId = (req['applianceId'] as String?)?.trim() ?? '';
+      var repairs = req['status'] == AppConstants.statusCompleted ? 1 : 0;
+      if (applianceId.isNotEmpty) {
+        final app = await ApplianceService()
+            .ref(applianceId)
+            .get()
+            .timeout(const Duration(seconds: 10));
+        if (app.exists) {
+          repairs = (app.data()?['repairCount'] as num?)?.toInt() ?? 0;
+        }
+      }
+      if (!mounted) return;
+      setState(() => _linkTo(
+            applianceId: applianceId.isNotEmpty ? applianceId : null,
+            // Old request without an appliance record: remember its ID
+            previousTrackingIds: applianceId.isEmpty ? [id] : const [],
+            type: req['applianceType'] as String?,
+            brand: req['brand'] as String?,
+            model: req['applianceModel'] as String?,
+            repairs: repairs,
+          ));
+    } catch (_) {
+      if (mounted) {
+        setState(() => _lookupError =
+            'We could not check that ID. Check your internet and try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _lookingUp = false);
+    }
+  }
+
+  // One big, easy-to-tap answer.
+  Widget _choiceTile(String label, bool selected, VoidCallback onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected ? AppColors.dark : const Color(0xFFD1D5DB),
+              width: selected ? 2 : 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                selected
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                color: selected ? AppColors.dark : const Color(0xFF9CA3AF),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                    color: AppColors.textDark,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // The "repaired here before?" question and what follows a "Yes".
+  // "No, first time" is the default, so the form works as before.
+  Widget _buildRepairedBefore() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Has this appliance been repaired here before?',
+          style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textDark),
+        ),
+        const SizedBox(height: 10),
+        _choiceTile(
+            'No, first time', !_repairedBefore, () => _setRepairedBefore(false)),
+        _choiceTile('Yes, repaired here before', _repairedBefore,
+            () => _setRepairedBefore(true)),
+        if (_repairedBefore) ...[
+          const SizedBox(height: 4),
+          if (_isLinked) _linkedCard() else ..._findAppliance(),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _findAppliance() {
+    return [
+      if (_choices.isNotEmpty) ...[
+        const Padding(
+          padding: EdgeInsets.only(top: 6, bottom: 8),
+          child: Text('Pick your appliance',
+              style: TextStyle(
+                  fontSize: AppColors.fontLabel, color: AppColors.textGray)),
+        ),
+        for (final c in _choices)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: InkWell(
+              onTap: () => _chooseAppliance(c),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 56),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFD1D5DB)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _title(c.type, c.brand, c.model).isEmpty
+                                ? 'Appliance'
+                                : _title(c.type, c.brand, c.model),
+                            style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.textDark),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            c.subtitle,
+                            style: const TextStyle(
+                                fontSize: AppColors.fontLabel,
+                                color: AppColors.textGray),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right,
+                        color: AppColors.textGray),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ] else
+        const Padding(
+          padding: EdgeInsets.only(top: 6, bottom: 4),
+          child: Text(
+            'We could not find an earlier appliance on your account.',
+            style: TextStyle(
+                fontSize: AppColors.fontLabel, color: AppColors.textGray),
+          ),
+        ),
+      Padding(
+        padding: const EdgeInsets.only(top: 6, bottom: 8),
+        child: Text(
+          _choices.isNotEmpty
+              ? 'Not in the list? Type the tracking ID from your old repair'
+              : 'Type the tracking ID from your old repair',
+          style: const TextStyle(
+              fontSize: AppColors.fontLabel, color: AppColors.textGray),
+        ),
+      ),
+      Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _oldIdController,
+              textCapitalization: TextCapitalization.characters,
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9]')),
+                LengthLimitingTextInputFormatter(8),
+              ],
+              style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 4,
+                  color: AppColors.textDark),
+              decoration: _decoration(hint: 'XXXXXXXX'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          SizedBox(
+            height: 50,
+            child: ElevatedButton(
+              onPressed: _lookingUp ? null : _findByTrackingId,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppColors.dark,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10)),
+              ),
+              child: _lookingUp
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Colors.white))
+                  : const Text('Find'),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 6),
+      Text(
+        _lookupError ?? 'You can find it in the text message we sent you.',
+        style: TextStyle(
+            fontSize: AppColors.fontCaption,
+            color: _lookupError != null
+                ? AppColors.danger
+                : AppColors.textGray),
+      ),
+    ];
+  }
+
+  // Shown after an appliance is picked or found.
+  Widget _linkedCard() {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.dark, width: 2),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(Icons.check_circle_outline,
+                  size: 26, color: AppColors.dark),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _linkedTitle.isEmpty ? 'Your appliance' : _linkedTitle,
+                      style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textDark),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _linkedRepairs <= 0
+                          ? 'We will add this repair to its history.'
+                          : (_linkedRepairs == 1
+                              ? 'Repaired 1 time. We will add this repair to its history.'
+                              : 'Repaired $_linkedRepairs times. We will add this repair to its history.'),
+                      style: const TextStyle(
+                          fontSize: AppColors.fontLabel,
+                          height: 1.35,
+                          color: AppColors.textGray),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'The appliance details are filled in for you. '
+            'Tell us the new problem below.',
+            style: TextStyle(
+                fontSize: AppColors.fontLabel,
+                height: 1.35,
+                color: AppColors.textGray),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton(
+            onPressed: () => setState(_clearLink),
+            child: const Text('Choose a different one'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _nameController.dispose();
@@ -70,6 +580,7 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
     _problemController.dispose();
     _brandController.dispose();
     _modelController.dispose();
+    _oldIdController.dispose();
     super.dispose();
   }
 
@@ -167,6 +678,10 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
             'applianceType': applianceType,
             'brand': _brandController.text.trim(),
             'applianceModel': _modelController.text.trim(),
+            // null = brand-new appliance (an ID is created on submit)
+            'applianceId': _selectedApplianceId,
+            // Old repairs that had no appliance record yet (may be empty)
+            'previousTrackingIds': _previousTrackingIds,
             'problemDescription': _problemController.text.trim(),
             'photoUrl': photoUrl,
           },
@@ -286,6 +801,10 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                     ),
                     const SizedBox(height: 12),
 
+                    // Shop closed today: the customer can still send the
+                    // request and will be updated when the shop opens.
+                    const ShopClosedNotice(bottomGap: 12),
+
                     // Info banner: what happens after the form
                     Container(
                       width: double.infinity,
@@ -325,6 +844,7 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                           controller: _nameController,
                           hint: 'e.g. Juan dela Cruz',
                           icon: Icons.person_outline,
+                          maxLength: 60,
                           validator: (v) => v == null || v.isEmpty
                               ? 'Please enter your name'
                               : null,
@@ -357,6 +877,7 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                           controller: _addressController,
                           hint: 'House/Bldg No., Street, Barangay, City, Province',
                           icon: Icons.location_on_outlined,
+                          maxLength: 200,
                           validator: (v) => v == null || v.isEmpty
                               ? 'Please enter address'
                               : null,
@@ -371,8 +892,16 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                       title: 'Appliance',
                       subtitle: 'Which appliance needs repair?',
                       children: [
+                        // Repaired here before? (default answer: No, first time)
+                        _buildRepairedBefore(),
+                        const SizedBox(height: 16),
                         _buildLabel('Appliance Type'),
                         DropdownButtonFormField<String>(
+                          // New key so the dropdown shows the picked type
+                          key: ValueKey(_selectedApplianceId ??
+                              (_previousTrackingIds.isEmpty
+                                  ? 'new'
+                                  : _previousTrackingIds.first)),
                           initialValue: _selectedAppliance,
                           isExpanded: true,
                           icon: const Icon(Icons.keyboard_arrow_down,
@@ -391,8 +920,12 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                                 child: Text(appliance),
                               ),
                           ],
-                          onChanged: (value) =>
-                              setState(() => _selectedAppliance = value),
+                          // Locked when a saved appliance is picked, so its
+                          // history cannot be mixed with a different item.
+                          onChanged: _isLinked
+                              ? null
+                              : (value) =>
+                                  setState(() => _selectedAppliance = value),
                           validator: (v) => v == null
                               ? 'Please select an appliance type'
                               : null,
@@ -403,6 +936,13 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                         _buildLabel('Brand (Optional)'),
                         TextFormField(
                           controller: _brandController,
+                          readOnly: _isLinked,
+                          maxLength: 40,
+                          buildCounter: (context,
+                                  {required currentLength,
+                                  required isFocused,
+                                  maxLength}) =>
+                              null,
                           textCapitalization: TextCapitalization.words,
                           style: const TextStyle(
                               fontSize: 15, color: AppColors.textDark),
@@ -416,6 +956,13 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                         _buildLabel('Model (Optional)'),
                         TextFormField(
                           controller: _modelController,
+                          readOnly: _isLinked,
+                          maxLength: 40,
+                          buildCounter: (context,
+                                  {required currentLength,
+                                  required isFocused,
+                                  maxLength}) =>
+                              null,
                           style: const TextStyle(
                               fontSize: 15, color: AppColors.textDark),
                           decoration: _decoration(
@@ -438,6 +985,7 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
                         TextFormField(
                           controller: _problemController,
                           maxLines: 4,
+                          maxLength: 1000,
                           style: const TextStyle(
                               fontSize: 15, color: AppColors.textDark),
                           decoration: _decoration(
@@ -729,4 +1277,35 @@ class _RepairRequestScreenState extends State<RepairRequestScreen> {
         ),
         validator: validator,
       );
+}
+
+/// One earlier appliance the customer can pick in "Yes, repaired here before".
+/// Either a saved appliance record ([applianceId]) or a group of older
+/// requests that have no appliance record yet ([previousTrackingIds]).
+class _ApplianceChoice {
+  final String? applianceId;
+  final List<String> previousTrackingIds = [];
+  final String? type;
+  final String? brand;
+  final String? model;
+  int repairs;
+  DateTime? last;
+
+  _ApplianceChoice({
+    this.applianceId,
+    this.type,
+    this.brand,
+    this.model,
+    this.repairs = 0,
+    this.last,
+  });
+
+  String get subtitle {
+    final when = last != null ? ShopSchedule.shortDate(last!) : null;
+    if (repairs > 0) {
+      final times = repairs == 1 ? 'Repaired 1 time' : 'Repaired $repairs times';
+      return when != null ? '$times · last $when' : times;
+    }
+    return when != null ? 'Requested on $when' : 'Earlier request';
+  }
 }

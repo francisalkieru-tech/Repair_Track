@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import '../../utils/privacy.dart';
 import '../../utils/colors.dart';
 import '../../utils/constants.dart';
 import '../../utils/ui_widgets.dart';
@@ -129,9 +131,22 @@ class ServiceHistoryScreen extends StatelessWidget {
             icon: Icons.person_outline,
             child: Column(
               children: [
-                _buildRow('Customer', data['name'] ?? ''),
-                _buildRow('Contact', data['contactNumber'] ?? ''),
-                _buildRow('Address', data['address'] ?? ''),
+                // Hidden unless the customer who owns this request is signed in
+                _buildRow(
+                    'Customer',
+                    _isOwner(data)
+                        ? '${data['name'] ?? ''}'
+                        : Privacy.maskName('${data['name'] ?? ''}')),
+                _buildRow(
+                    'Contact',
+                    _isOwner(data)
+                        ? '${data['contactNumber'] ?? ''}'
+                        : Privacy.maskPhone('${data['contactNumber'] ?? ''}')),
+                _buildRow(
+                    'Address',
+                    _isOwner(data)
+                        ? '${data['address'] ?? ''}'
+                        : Privacy.maskAddress('${data['address'] ?? ''}')),
                 _buildRow('Appliance', data['applianceType'] ?? ''),
                 _buildRow('Problem', data['problemDescription'] ?? ''),
                 if (createdAt != null)
@@ -538,6 +553,12 @@ class ServiceHistoryScreen extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  // True only for the customer who made this request (signed in).
+  bool _isOwner(Map<String, dynamic> data) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    return uid != null && uid == data['customerId'];
   }
 
   Widget _buildRow(String label, String value) {

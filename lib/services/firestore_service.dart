@@ -1,6 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import '../utils/constants.dart';
+import 'appliance_service.dart';
 
 class FirestoreService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -56,11 +58,6 @@ class FirestoreService {
         .snapshots();
   }
 
-  // ---- Lookup by tracking ID ------------------------------------------
-  // New requests use the tracking ID as their document ID, so this is a
-  // direct document get, which the rules allow without logging in (guest
-  // tracking). Older requests have a random document ID; for those we fall
-  // back to a query, which the rules only allow for the owner / staff.
   Future<DocumentSnapshot<Map<String, dynamic>>?> getRequestByTrackingId(
       String trackingId) async {
     final id = trackingId.trim().toUpperCase();
@@ -120,6 +117,7 @@ class FirestoreService {
     String? assignedTechnician,
     String? assignedTechnicianUid,
     DateTime? scheduledDate,
+    DateTime? bringInDate, // On-Site: day/time the customer brings it in
     String? photoUrl,
     int? warrantyMonths,
     String? warrantyTerms,
@@ -149,6 +147,9 @@ class FirestoreService {
     if (scheduledDate != null) {
       historyEntry['scheduledDate'] = Timestamp.fromDate(scheduledDate);
     }
+    if (bringInDate != null) {
+      historyEntry['bringInDate'] = Timestamp.fromDate(bringInDate);
+    }
     if (photoUrl != null) {
       historyEntry['photoUrl'] = photoUrl;
     }
@@ -170,18 +171,29 @@ class FirestoreService {
     if (scheduledDate != null) {
       updateData['scheduledVisit'] = Timestamp.fromDate(scheduledDate);
     }
+    // Separate from scheduledVisit so On-Site drop-offs do not show up in
+    // the Tech Visit schedule screens.
+    if (bringInDate != null) {
+      updateData['bringInAt'] = Timestamp.fromDate(bringInDate);
+    }
 
+    DateTime? warrantyExpiresAt;
     if (newStatus == 'Completed') {
       updateData['qrData'] = 'repairtrack://track/$trackingId';
       updateData['qrGeneratedAt'] = FieldValue.serverTimestamp();
 
       if (warrantyMonths != null && warrantyMonths > 0) {
         final now = DateTime.now();
+        // Clamp the day to the target month (Jan 31 + 1 month = Feb 28/29,
+        // not Mar 2/3).
+        final targetMonth = now.month + warrantyMonths;
+        final lastDay = DateTime(now.year, targetMonth + 1, 0).day;
         final expiresAt = DateTime(
           now.year,
-          now.month + warrantyMonths,
-          now.day,
+          targetMonth,
+          now.day > lastDay ? lastDay : now.day,
         );
+        warrantyExpiresAt = expiresAt;
         updateData['warrantyMonths'] = warrantyMonths;
         updateData['warrantyTerms'] = (warrantyTerms ?? '').trim();
         updateData['warrantyStartAt'] = Timestamp.now();
@@ -189,15 +201,33 @@ class FirestoreService {
       }
     }
 
-    // Without a timeout this Future never completes while the phone is
-    // offline (Firestore queues the write), leaving the screen on a
-    // spinner forever. Callers catch the TimeoutException and re-enable
-    // their buttons; the queued write still syncs once the phone is online.
     await _db
         .collection('repairRequests')
         .doc(docId)
         .update(updateData)
         .timeout(const Duration(seconds: 15));
+
+    // A finished repair is added to the appliance's repair history (the one
+    // the QR sticker shows). Failures here never block completing the ticket.
+    if (newStatus == 'Completed') {
+      await ApplianceService().recordCompletedRepair(
+        requestDocId: docId,
+        warrantyExpiresAt: warrantyExpiresAt,
+        warrantyMonths: warrantyMonths,
+        warrantyTerms: warrantyTerms,
+      );
+    }
+
+    // Any other status change: update the "current repair" shown on the QR page
+    // (best-effort, never blocks the status change).
+    if (newStatus != 'Completed' && newStatus != 'Declined') {
+      await ApplianceService().syncCurrent(docId);
+    }
+
+    // A declined request is no longer the appliance's open repair.
+    if (newStatus == 'Declined') {
+      await ApplianceService().refreshActiveFor(docId);
+    }
   }
 
   Stream<QuerySnapshot> streamTechnicians() {
@@ -251,10 +281,6 @@ class FirestoreService {
         .snapshots();
   }
 
-  // Technician assignment queue. [currentOrderIds] is the queue as Admin
-  // sees it now (technician doc ids, next-in-line first); every id in
-  // [moveToEnd] is moved to the back, in the order given. Positions are
-  // rewritten for the whole queue so they stay unique and gap-free.
   Future<void> moveTechniciansToQueueEnd({
     required List<String> currentOrderIds,
     required List<String> moveToEnd,
@@ -283,9 +309,6 @@ class FirestoreService {
     await batch.commit();
   }
 
-  // Used by the technician's own home screen to list jobs assigned
-  // to them. Sorted client-side (see technician_home_screen.dart)
-  // to avoid requiring a composite index for uid + status ordering.
   Stream<QuerySnapshot> streamMyJobs(String technicianUid) {
     return _db
         .collection('repairRequests')
@@ -293,10 +316,6 @@ class FirestoreService {
         .snapshots();
   }
 
-  // Admin <-> Technician chat — one thread per technician (not per
-  // job), matching the floating-bubble "Messenger-style" widget design
-  // instead of a notes field buried inside each job. Replaces the
-  // earlier per-job `techNotes` approach entirely.
   Stream<DocumentSnapshot<Map<String, dynamic>>> streamChat(
       String technicianDocId) {
     return _db
@@ -305,18 +324,10 @@ class FirestoreService {
         .snapshots();
   }
 
-  // ADMIN ONLY (see firestore.rules): every technician's chat thread
-  // at once, so the floating chat bubble can show one aggregate
-  // unread count without Admin having opened each thread.
   Stream<QuerySnapshot<Map<String, dynamic>>> streamAllChats() {
     return _db.collection('technicianChats').snapshots();
   }
 
-  // Marks a chat thread as read by one side — stamps
-  // adminLastRead/technicianLastRead with now, so unread counts (any
-  // message from the OTHER side newer than this) go back to zero.
-  // Called when that side actually opens the thread panel, not just
-  // when the bubble is visible.
   Future<void> markChatRead({
     required String technicianDocId,
     required String reader, // 'admin' or 'technician'
@@ -345,26 +356,13 @@ class FirestoreService {
     }, SetOptions(merge: true));
   }
 
-  // Lightweight "online" presence — no Realtime Database or Cloud
-  // Functions in this app, so this is an approximation: the
-  // technician's own screen calls this every ~30s while the app is
-  // open (see technicians_pending_tab.dart / technicians_current_tab.dart),
-  // and Admin's technician
-  // picker (tech_chat_widget.dart) treats "lastSeen within the last 2
-  // minutes" as online. It can lag by up to that window after the
-  // technician actually closes the app — there's no way to detect an
-  // app kill/crash instantly without a real presence system — but
-  // needs no extra backend and is good enough to show at a glance.
+
   Future<void> updateTechnicianPresence(String technicianDocId) async {
     await _db.collection('technicians').doc(technicianDocId).set({
       'lastSeen': Timestamp.now(),
     }, SetOptions(merge: true));
   }
 
-  // ADMIN: opens the 24-hour "who sources the part" window on a job
-  // that's Waiting for Parts. Called after Admin has reviewed the
-  // technician's note and filled in the part details/price for the
-  // customer to see.
   Future<void> openPartsDecision({
     required String docId,
     required String partDetails,
@@ -378,9 +376,6 @@ class FirestoreService {
     });
   }
 
-  // CUSTOMER: answers the parts-sourcing prompt on their own request.
-  // Security rules independently enforce the deadline and the
-  // allowed field set — this is just the client-side call.
   Future<void> submitPartsDecision({
     required String docId,
     required String partsSource,
@@ -392,25 +387,25 @@ class FirestoreService {
     });
   }
 
-  // ADMIN (client-side "cron"): there's no Cloud Functions/Blaze plan
-  // here, so instead of a server-side scheduled job, Admin's own app
-  // checks for expired decision windows every time the requests list
-  // loads and applies the Shop-Supplied default itself. Safe to call
-  // repeatedly — it only touches jobs still 'awaiting_customer' past
-  // their deadline, so it's a no-op once a job's decision is settled.
   Future<void> applyExpiredPartsDecisionDefaults() async {
-    final now = Timestamp.now();
-    final expired = await _db
+   try {
+    final now = DateTime.now();
+    // One equality filter only (no composite index needed); the deadline is
+    // compared here instead of in the query.
+    final waiting = await _db
         .collection('repairRequests')
         .where('partsDecisionStatus',
             isEqualTo: AppConstants.partsDecisionAwaitingCustomer)
-        .where('partsDecisionDeadline', isLessThan: now)
         .get();
+    final expiredDocs = waiting.docs.where((d) {
+      final deadline = d.data()['partsDecisionDeadline'];
+      return deadline is Timestamp && deadline.toDate().isBefore(now);
+    }).toList();
 
-    if (expired.docs.isEmpty) return;
+    if (expiredDocs.isEmpty) return;
 
     final batch = _db.batch();
-    for (final doc in expired.docs) {
+    for (final doc in expiredDocs) {
       batch.update(doc.reference, {
         'partsSource': AppConstants.partsSourceShop,
         'partsDecisionStatus': AppConstants.partsDecisionDecided,
@@ -419,5 +414,9 @@ class FirestoreService {
       });
     }
     await batch.commit();
+   } catch (e) {
+    // Runs in the background when Admin opens Requests; never crash the screen.
+    debugPrint('applyExpiredPartsDecisionDefaults failed: $e');
+   }
   }
 }
