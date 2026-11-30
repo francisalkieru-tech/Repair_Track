@@ -64,10 +64,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _saveProfile() async {
     if (!_formKey.currentState!.validate()) return;
 
-    setState(() => _isSaving = true);
-
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return;
+    setState(() => _isSaving = true);
 
     try {
       await FirebaseFirestore.instance.collection('customers').doc(uid).update({
@@ -76,6 +75,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         'address': _addressController.text.trim(),
       });
 
+      if (!mounted) return;
       setState(() {
         _isSaving = false;
         _isEditing = false;

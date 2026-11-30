@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../services/firestore_service.dart';
 import '../../utils/constants.dart';
 import '../../widget/notification_bell.dart';
 
@@ -182,62 +183,6 @@ class AdminTopBar extends StatefulWidget {
 }
 
 class _AdminTopBarState extends State<AdminTopBar> {
-  Timer? _clockTimer;
-  DateTime _now = DateTime.now();
-
-  @override
-  void initState() {
-    super.initState();
-    // Tick every second so the clock next to the date stays live.
-    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _now = DateTime.now());
-    });
-  }
-
-  @override
-  void dispose() {
-    _clockTimer?.cancel();
-    super.dispose();
-  }
-
-  static const _days = [
-    'Monday',
-    'Tuesday',
-    'Wednesday',
-    'Thursday',
-    'Friday',
-    'Saturday',
-    'Sunday'
-  ];
-
-  static const _months = [
-    'January',
-    'February',
-    'March',
-    'April',
-    'May',
-    'June',
-    'July',
-    'August',
-    'September',
-    'October',
-    'November',
-    'December'
-  ];
-
-  String _dateStr(bool compact) => compact
-      ? '${_days[_now.weekday - 1].substring(0, 3)}, '
-          '${_months[_now.month - 1].substring(0, 3)} ${_now.day}'
-      : '${_days[_now.weekday - 1]}, ${_months[_now.month - 1]} ${_now.day}, ${_now.year}';
-
-  String _timeStr(bool compact) {
-    final hour = _now.hour % 12 == 0 ? 12 : _now.hour % 12;
-    final minute = _now.minute.toString().padLeft(2, '0');
-    final second = _now.second.toString().padLeft(2, '0');
-    final ampm = _now.hour >= 12 ? 'PM' : 'AM';
-    return compact ? '$hour:$minute $ampm' : '$hour:$minute:$second $ampm';
-  }
-
   @override
   Widget build(BuildContext context) {
     final compact = MediaQuery.of(context).size.width < 600;
@@ -250,10 +195,12 @@ class _AdminTopBarState extends State<AdminTopBar> {
         border: Border(bottom: BorderSide(color: kAdminCardBorder)),
       ),
       child: StreamBuilder<DocumentSnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('shopSettings')
-            .doc('config')
-            .snapshots(),
+        stream: FirestoreService.shared<DocumentSnapshot>(
+            'shopSettings:config',
+            () => FirebaseFirestore.instance
+                .collection('shopSettings')
+                .doc('config')
+                .snapshots()),
         builder: (context, snapshot) {
           String shopName = '';
           String? logoUrl;
@@ -285,39 +232,7 @@ class _AdminTopBarState extends State<AdminTopBar> {
                       ),
                     ),
                     const SizedBox(height: 2),
-                    Row(
-                      children: [
-                        Text(
-                          _dateStr(compact),
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: kAdminTextGray,
-                          ),
-                        ),
-                        const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 6),
-                          child: Text(
-                            '•',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: kAdminTextGray,
-                            ),
-                          ),
-                        ),
-                        Flexible(
-                          child: Text(
-                            _timeStr(compact),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: kAdminTextGray,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                    _LiveClock(compact: compact),
                   ],
                 ),
               ),
@@ -346,6 +261,106 @@ class _AdminTopBarState extends State<AdminTopBar> {
           );
         },
       ),
+    );
+  }
+}
+
+/// Date and live clock. It is a separate widget on purpose: it ticks every
+/// second, and only this small Text row is rebuilt, not the whole top bar
+/// (which also holds the notification bell and the shop-settings listener).
+class _LiveClock extends StatefulWidget {
+  final bool compact;
+  const _LiveClock({required this.compact});
+
+  @override
+  State<_LiveClock> createState() => _LiveClockState();
+}
+
+class _LiveClockState extends State<_LiveClock> {
+  Timer? _timer;
+  DateTime _now = DateTime.now();
+
+  static const _days = [
+    'Monday',
+    'Tuesday',
+    'Wednesday',
+    'Thursday',
+    'Friday',
+    'Saturday',
+    'Sunday'
+  ];
+
+  static const _months = [
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December'
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _now = DateTime.now());
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _dateStr(bool compact) => compact
+      ? '${_days[_now.weekday - 1].substring(0, 3)}, '
+          '${_months[_now.month - 1].substring(0, 3)} ${_now.day}'
+      : '${_days[_now.weekday - 1]}, ${_months[_now.month - 1]} ${_now.day}, ${_now.year}';
+
+  String _timeStr(bool compact) {
+    final hour = _now.hour % 12 == 0 ? 12 : _now.hour % 12;
+    final minute = _now.minute.toString().padLeft(2, '0');
+    final second = _now.second.toString().padLeft(2, '0');
+    final ampm = _now.hour >= 12 ? 'PM' : 'AM';
+    return compact ? '$hour:$minute $ampm' : '$hour:$minute:$second $ampm';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final compact = widget.compact;
+    return Row(
+      children: [
+        Text(
+          _dateStr(compact),
+          style: const TextStyle(fontSize: 12, color: kAdminTextGray),
+        ),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 6),
+          child: Text(
+            '•',
+            style: TextStyle(fontSize: 12, color: kAdminTextGray),
+          ),
+        ),
+        Flexible(
+          child: Text(
+            _timeStr(compact),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: kAdminTextGray,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

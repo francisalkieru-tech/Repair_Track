@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../services/firestore_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../tracking/tracking_screen.dart';
 import '../../utils/colors.dart';
@@ -100,10 +101,10 @@ class MyRepairScreen extends StatelessWidget {
 
             Expanded(
               child: StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
+                stream: FirestoreService.shared('myRequests:$uid', () => FirebaseFirestore.instance
                     .collection('repairRequests')
                     .where('customerId', isEqualTo: uid)
-                    .snapshots(),
+                    .snapshots()),
                 builder: (context, snapshot) {
                   // Loading  shared indicator na may label, hindi
                   // bare spinner lang.

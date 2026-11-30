@@ -1,11 +1,75 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import '../utils/constants.dart';
 import 'appliance_service.dart';
 
+
+/// One Firestore listener shared by every widget that asks for the same
+/// stream. Without this, a screen that calls `streamX()` inside build() opens
+/// a NEW listener on every rebuild (the admin top bar rebuilds every second
+/// because of its clock), which made the whole app slow and wasted reads.
+/// A new subscriber immediately gets the last value, and the real listener is
+/// closed when nobody is listening any more.
+class _SharedStream<T> {
+  _SharedStream(this._open);
+
+  final Stream<T> Function() _open;
+  final List<MultiStreamController<T>> _listeners = [];
+  StreamSubscription<T>? _sub;
+  T? _last;
+  bool _hasLast = false;
+
+  late final Stream<T> stream = Stream<T>.multi((controller) {
+    if (_hasLast) controller.add(_last as T);
+    _listeners.add(controller);
+    _sub ??= _open().listen(
+      (value) {
+        _last = value;
+        _hasLast = true;
+        for (final c in List.of(_listeners)) {
+          c.add(value);
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        for (final c in List.of(_listeners)) {
+          c.addError(error, stack);
+        }
+      },
+      onDone: () {
+        // Let the next subscriber open a fresh listener.
+        _sub = null;
+        _hasLast = false;
+        _last = null;
+      },
+    );
+    controller.onCancel = () {
+      _listeners.remove(controller);
+      if (_listeners.isEmpty) {
+        _sub?.cancel();
+        _sub = null;
+        _hasLast = false;
+        _last = null;
+      }
+    };
+  }, isBroadcast: true);
+}
+
+final Map<String, _SharedStream<dynamic>> _sharedStreams = {};
+
 class FirestoreService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
+
+  /// Returns the same stream object for the same [key], so a widget can call
+  /// this inside build() without opening a new Firestore listener each time.
+  static Stream<T> shared<T>(String key, Stream<T> Function() open) {
+    final existing = _sharedStreams[key];
+    if (existing is _SharedStream<T>) return existing.stream;
+    final created = _SharedStream<T>(open);
+    _sharedStreams[key] = created;
+    return created.stream;
+  }
 
   // In-app notifications — a simple bell-icon inbox for each of the
   // three roles, separate from the floating chat and from SMS (which
@@ -41,7 +105,8 @@ class FirestoreService {
     if (recipientId != null) {
       q = q.where('recipientId', isEqualTo: recipientId);
     }
-    return q.snapshots();
+    return shared('notifications:$recipientType:${recipientId ?? ''}',
+        () => q.snapshots());
   }
 
   Future<void> markNotificationRead(String notificationId) async {
@@ -52,10 +117,12 @@ class FirestoreService {
   }
 
   Stream<QuerySnapshot> streamRepairRequests() {
-    return _db
-        .collection('repairRequests')
-        .orderBy('createdAt', descending: true)
-        .snapshots();
+    return shared<QuerySnapshot>(
+        'repairRequests:all',
+        () => _db
+            .collection('repairRequests')
+            .orderBy('createdAt', descending: true)
+            .snapshots());
   }
 
   Future<DocumentSnapshot<Map<String, dynamic>>?> getRequestByTrackingId(
@@ -231,7 +298,8 @@ class FirestoreService {
   }
 
   Stream<QuerySnapshot> streamTechnicians() {
-    return _db.collection('technicians').orderBy('name').snapshots();
+    return shared<QuerySnapshot>('technicians:all',
+        () => _db.collection('technicians').orderBy('name').snapshots());
   }
 
   // CLOCK IN / CLOCK OUT (technician's own duty button)
@@ -272,13 +340,15 @@ class FirestoreService {
 
   Stream<QuerySnapshot> streamDutyLogs(String technicianDocId,
       {int limit = 20}) {
-    return _db
-        .collection('technicians')
-        .doc(technicianDocId)
-        .collection('dutyLogs')
-        .orderBy('timestamp', descending: true)
-        .limit(limit)
-        .snapshots();
+    return shared<QuerySnapshot>(
+        'dutyLogs:$technicianDocId:$limit',
+        () => _db
+            .collection('technicians')
+            .doc(technicianDocId)
+            .collection('dutyLogs')
+            .orderBy('timestamp', descending: true)
+            .limit(limit)
+            .snapshots());
   }
 
   Future<void> moveTechniciansToQueueEnd({
@@ -310,22 +380,27 @@ class FirestoreService {
   }
 
   Stream<QuerySnapshot> streamMyJobs(String technicianUid) {
-    return _db
-        .collection('repairRequests')
-        .where('assignedTechnicianUid', isEqualTo: technicianUid)
-        .snapshots();
+    return shared<QuerySnapshot>(
+        'myJobs:$technicianUid',
+        () => _db
+            .collection('repairRequests')
+            .where('assignedTechnicianUid', isEqualTo: technicianUid)
+            .snapshots());
   }
 
   Stream<DocumentSnapshot<Map<String, dynamic>>> streamChat(
       String technicianDocId) {
-    return _db
-        .collection('technicianChats')
-        .doc(technicianDocId)
-        .snapshots();
+    return shared<DocumentSnapshot<Map<String, dynamic>>>(
+        'chat:$technicianDocId',
+        () => _db
+            .collection('technicianChats')
+            .doc(technicianDocId)
+            .snapshots());
   }
 
   Stream<QuerySnapshot<Map<String, dynamic>>> streamAllChats() {
-    return _db.collection('technicianChats').snapshots();
+    return shared<QuerySnapshot<Map<String, dynamic>>>(
+        'chats:all', () => _db.collection('technicianChats').snapshots());
   }
 
   Future<void> markChatRead({

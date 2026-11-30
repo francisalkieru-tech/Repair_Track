@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -78,6 +79,35 @@ class ApplianceHistoryScreen extends StatelessWidget {
 
   Widget _content(
       BuildContext context, String id, Map<String, dynamic> data) {
+    final current = data['currentRepair'] is Map
+        ? Map<String, dynamic>.from(data['currentRepair'] as Map)
+        : <String, dynamic>{};
+    final ids = <String>{
+      if (current['openIds'] is List)
+        for (final v in current['openIds'] as List)
+          if (v is String && v.trim().isNotEmpty) v.trim(),
+      if (((current['trackingId'] as String?) ?? '').trim().isNotEmpty)
+        (current['trackingId'] as String).trim(),
+    }.toList();
+
+    // The record on the appliance can be out of date (a repair finished or
+    // declined after it was written), so each repair is checked live and only
+    // the ones that are really still open are shown as "current".
+    return _OpenRepairsGate(
+      ids: ids,
+      builder: (context, openIds) =>
+          _page(context, id, data, current, ids, openIds),
+    );
+  }
+
+  Widget _page(
+    BuildContext context,
+    String id,
+    Map<String, dynamic> data,
+    Map<String, dynamic> current,
+    List<String> knownIds,
+    List<String> openIds,
+  ) {
     final type = (data['applianceType'] as String?) ?? 'Appliance';
     final brand = (data['brand'] as String?)?.trim() ?? '';
     final model = (data['applianceModel'] as String?)?.trim() ?? '';
@@ -96,16 +126,27 @@ class ApplianceHistoryScreen extends StatelessWidget {
       if (at is Timestamp && bt is Timestamp) return bt.compareTo(at);
       return 0;
     });
+    // Open repairs: checked live when the record knows their tracking IDs,
+    // otherwise (old records) the flag on the appliance decides.
+    final hasActiveRepair = knownIds.isNotEmpty
+        ? openIds.isNotEmpty
+        : data['hasActiveRepair'] == true;
+
+    // Clean the list: a repair is listed once (the same request can be
+    // recorded twice, e.g. by "View QR" and by Complete), and a repair that
+    // is still open is shown under "Current Repair", not in the history.
+    final seen = <String>{};
+    history.removeWhere((h) {
+      final t = ((h['trackingId'] as String?) ?? '').trim();
+      if (t.isEmpty) return false;
+      if (openIds.contains(t)) return true;
+      return !seen.add(t);
+    });
+
     final count = history.length;
     final lastDone = count > 0 && history.first['completedAt'] is Timestamp
         ? (history.first['completedAt'] as Timestamp).toDate()
         : null;
-
-    final hasActiveRepair = data['hasActiveRepair'] == true;
-    final current = data['currentRepair'] is Map
-        ? Map<String, dynamic>.from(data['currentRepair'] as Map)
-        : <String, dynamic>{};
-    final currentTrackingId = ((current['trackingId'] as String?) ?? '').trim();
 
     // Header look: green when finished work exists, dark otherwise.
     final done = count > 0 && !hasActiveRepair;
@@ -188,17 +229,34 @@ class ApplianceHistoryScreen extends StatelessWidget {
               ),
               const SizedBox(height: 20),
 
-              // Repair in progress (live)
+              // Repairs in progress (live). An appliance can have more than
+              // one open at the same time; all of them are listed.
               if (hasActiveRepair) ...[
                 _section(
-                  title: 'Current Repair',
+                  title: openIds.length > 1
+                      ? 'Current Repairs (${openIds.length})'
+                      : 'Current Repair',
                   icon: Icons.build_circle_outlined,
-                  child: currentTrackingId.isEmpty
+                  child: openIds.isEmpty
                       ? _currentSummary(current)
-                      : _RequestRecord(
-                          trackingId: currentTrackingId,
-                          showStatus: true,
-                          fallback: _currentSummary(current),
+                      : Column(
+                          children: [
+                            for (var i = 0; i < openIds.length; i++) ...[
+                              if (i > 0)
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 8),
+                                  child: Divider(color: Color(0xFFE5E7EB)),
+                                ),
+                              _RequestRecord(
+                                trackingId: openIds[i],
+                                showStatus: true,
+                                showCustomer: i == 0,
+                                fallback: i == 0
+                                    ? _currentSummary(current)
+                                    : _row('Tracking ID', openIds[i]),
+                              ),
+                            ],
+                          ],
                         ),
                 ),
                 const SizedBox(height: 16),
@@ -224,7 +282,7 @@ class ApplianceHistoryScreen extends StatelessWidget {
                               entry: history[i],
                               number: history.length - i,
                               isLast: i == history.length - 1,
-                              initiallyExpanded: i == 0,
+                              initiallyExpanded: false,
                             ),
                         ],
                       ),
@@ -635,6 +693,7 @@ class _HistoryItemState extends State<_HistoryItem> {
                         : _RequestRecord(
                             trackingId: trackingId,
                             showStatus: false,
+                            showCustomer: false,
                             fallback: summary,
                           ),
                   ],
@@ -657,12 +716,17 @@ class _RequestRecord extends StatefulWidget {
   final String trackingId;
   final bool showStatus;
 
+  /// The customer's name, number and address are shown once, in the current
+  /// repair, not repeated in every history item.
+  final bool showCustomer;
+
   /// Shown while the record cannot be read.
   final Widget fallback;
 
   const _RequestRecord({
     required this.trackingId,
     required this.showStatus,
+    this.showCustomer = true,
     required this.fallback,
   });
 
@@ -672,7 +736,10 @@ class _RequestRecord extends StatefulWidget {
 
 class _RequestRecordState extends State<_RequestRecord> {
   late final Stream<List<DocumentSnapshot<Map<String, dynamic>>>> _stream =
-      FirestoreService().streamRequestByTrackingId(widget.trackingId);
+      FirestoreService.shared(
+    'qrRequest:${widget.trackingId}',
+    () => FirestoreService().streamRequestByTrackingId(widget.trackingId),
+  );
 
   bool _canSeeCustomer(Map<String, dynamic> data) {
     if (kShowCustomerDetailsOnQr) return true;
@@ -766,9 +833,11 @@ class _RequestRecordState extends State<_RequestRecord> {
           Column(
             children: [
               _row('Tracking ID', widget.trackingId),
-              _row('Customer', see ? name : Privacy.maskName(name)),
-              _row('Contact', see ? contact : Privacy.maskPhone(contact)),
-              _row('Address', see ? address : Privacy.maskAddress(address)),
+              if (widget.showCustomer) ...[
+                _row('Customer', see ? name : Privacy.maskName(name)),
+                _row('Contact', see ? contact : Privacy.maskPhone(contact)),
+                _row('Address', see ? address : Privacy.maskAddress(address)),
+              ],
               _row('Appliance', '${data['applianceType'] ?? ''}'),
               _row('Problem', '${data['problemDescription'] ?? ''}'),
               if (createdAt != null) _row('Date Filed', _formatDate(createdAt)),
@@ -972,5 +1041,80 @@ class _RequestRecordState extends State<_RequestRecord> {
         ],
       ),
     );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Which of the appliance's repairs are really still open? Each one is read
+// live, so a finished repair never stays on the page as "current" (for
+// example stuck on On-Site) just because the appliance record is out of date.
+// A repair that cannot be read yet or at all counts as open.
+// ---------------------------------------------------------------------------
+
+class _OpenRepairsGate extends StatefulWidget {
+  final List<String> ids;
+  final Widget Function(BuildContext context, List<String> openIds) builder;
+
+  const _OpenRepairsGate({required this.ids, required this.builder});
+
+  @override
+  State<_OpenRepairsGate> createState() => _OpenRepairsGateState();
+}
+
+class _OpenRepairsGateState extends State<_OpenRepairsGate> {
+  final Map<String, StreamSubscription<dynamic>> _subs = {};
+  final Map<String, String> _status = {}; // tracking ID -> latest status
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant _OpenRepairsGate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  void _sync() {
+    // Stop listening to repairs that are no longer on the list
+    for (final id in _subs.keys.toList()) {
+      if (!widget.ids.contains(id)) {
+        _subs.remove(id)?.cancel();
+        _status.remove(id);
+      }
+    }
+    // Listen to new ones (the stream is shared with the record below it)
+    for (final id in widget.ids) {
+      if (_subs.containsKey(id)) continue;
+      _subs[id] = FirestoreService.shared(
+        'qrRequest:$id',
+        () => FirestoreService().streamRequestByTrackingId(id),
+      ).listen((docs) {
+        final status = docs.isEmpty
+            ? ''
+            : ((docs.first.data()?['status'] as String?) ?? '');
+        if (!mounted || _status[id] == status) return;
+        setState(() => _status[id] = status);
+      }, onError: (_) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs.values) {
+      s.cancel();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final open = [
+      for (final id in widget.ids)
+        if (_status[id] != 'Completed' && _status[id] != 'Declined') id,
+    ];
+    return widget.builder(context, open);
   }
 }

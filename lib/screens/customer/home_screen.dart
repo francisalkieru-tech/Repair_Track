@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../services/firestore_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../services/auth_service.dart';
@@ -143,10 +144,10 @@ class _HomeScreenState extends State<HomeScreen> {
               const _SectionHeader('Your Repair Summary'),
               const SizedBox(height: 12),
               StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
+                stream: FirestoreService.shared('myRequests:$uid', () => FirebaseFirestore.instance
                     .collection('repairRequests')
                     .where('customerId', isEqualTo: uid)
-                    .snapshots(),
+                    .snapshots()),
                 builder: (context, snapshot) {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return const Row(
@@ -243,10 +244,10 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: 12),
               StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
+                stream: FirestoreService.shared('myRequests:$uid', () => FirebaseFirestore.instance
                     .collection('repairRequests')
                     .where('customerId', isEqualTo: uid)
-                    .snapshots(),
+                    .snapshots()),
                 builder: (context, snapshot) {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return const _MenuCard(

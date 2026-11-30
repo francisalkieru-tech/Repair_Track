@@ -36,6 +36,8 @@ class _TechnicianMainNavState extends State<TechnicianMainNav> {
     return doc.data()?['technicianDocId'];
   }
 
+  Future<String?>? _idFuture;
+
   void _ensurePresenceHeartbeat(String technicianDocId) {
     if (_presenceStartedFor == technicianDocId) return;
     _presenceTimer?.cancel();
@@ -65,7 +67,9 @@ class _TechnicianMainNavState extends State<TechnicianMainNav> {
       backgroundColor: AppColors.background,
       body: SafeArea(
         child: FutureBuilder<String?>(
-          future: _resolveTechnicianDocId(uid),
+          // Cached: a FutureBuilder whose future is created inside build()
+          // runs the lookup (and shows a spinner) again on every rebuild.
+          future: _idFuture ??= _resolveTechnicianDocId(uid),
           builder: (context, idSnapshot) {
             if (idSnapshot.connectionState == ConnectionState.waiting) {
               return const Center(child: CircularProgressIndicator());
@@ -79,10 +83,12 @@ class _TechnicianMainNavState extends State<TechnicianMainNav> {
             _ensurePresenceHeartbeat(resolvedId);
 
             return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-              stream: FirebaseFirestore.instance
-                  .collection('technicians')
-                  .doc(resolvedId)
-                  .snapshots(),
+              stream: FirestoreService.shared(
+                  'technician:$resolvedId',
+                  () => FirebaseFirestore.instance
+                      .collection('technicians')
+                      .doc(resolvedId)
+                      .snapshots()),
               builder: (context, techSnapshot) {
                 final techName =
                     techSnapshot.data?.data()?['name'] as String? ??

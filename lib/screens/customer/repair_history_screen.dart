@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../services/firestore_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../tracking/tracking_screen.dart';
 import '../../utils/colors.dart';
@@ -65,10 +66,10 @@ class RepairHistoryScreen extends StatelessWidget {
             const SizedBox(height: 8),
             Expanded(
               child: StreamBuilder<QuerySnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('repairRequests')
-            .where('customerId', isEqualTo: uid)
-            .snapshots(),
+        stream: FirestoreService.shared('myRequests:$uid', () => FirebaseFirestore.instance
+                    .collection('repairRequests')
+                    .where('customerId', isEqualTo: uid)
+                    .snapshots()),
         builder: (context, snapshot) {
           // Loading — shared indicator na may label.
           if (snapshot.connectionState == ConnectionState.waiting) {

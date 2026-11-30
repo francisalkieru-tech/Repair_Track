@@ -34,7 +34,8 @@ class TechnicianResumeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-      stream: _ref.snapshots(),
+      stream: FirestoreService.shared(
+          'technician:$technicianDocId', () => _ref.snapshots()),
       builder: (context, techSnap) {
         final tech = techSnap.data?.data();
         return StreamBuilder<QuerySnapshot>(

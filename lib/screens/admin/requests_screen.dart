@@ -10,6 +10,7 @@ import '../../utils/qr_printer.dart';
 import '../../utils/qr_sticker.dart';
 import '../../services/firestore_service.dart';
 import '../../services/appliance_service.dart';
+import '../tracking/appliance_history_screen.dart';
 import '../../widget/schedule_picker.dart';
 import '../../utils/shop_schedule.dart';
 import '../../services/sms_service.dart';
@@ -1479,8 +1480,11 @@ class _UpdateStatusSheetState extends State<_UpdateStatusSheet> {
       // technician's actual workload.
       var finalStatus = _selectedStatus;
       if (_selectedStatus == 'In Process' && _selectedTechnician != null) {
-        final allJobsSnap =
-            await FirebaseFirestore.instance.collection('repairRequests').get();
+        // Only the selected technician's jobs, not the whole collection.
+        final allJobsSnap = await FirebaseFirestore.instance
+            .collection('repairRequests')
+            .where('assignedTechnician', isEqualTo: _selectedTechnician)
+            .get();
         final allJobs = allJobsSnap.docs
             .map((d) => {...d.data(), 'id': d.id})
             .toList();
@@ -3384,6 +3388,33 @@ class _QrCodeDialogState extends State<_QrCodeDialog> {
                 onPressed: _busy ? null : _download,
                 icon: const Icon(Icons.download, size: 18),
                 label: const Text('Download PNG'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF111827),
+                  side: const BorderSide(color: Color(0xFFD1D5DB)),
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            // Opens the same page the sticker opens, inside the app. Handy on
+            // a laptop / web where the repairtrack:// link cannot be
+            // scanned, so Admin can still see what customers will see.
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: (_busy || _applianceId == null)
+                    ? null
+                    : () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ApplianceHistoryScreen(
+                                applianceId: _applianceId!),
+                          ),
+                        ),
+                icon: const Icon(Icons.visibility_outlined, size: 18),
+                label: const Text('Preview QR page'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: const Color(0xFF111827),
                   side: const BorderSide(color: Color(0xFFD1D5DB)),

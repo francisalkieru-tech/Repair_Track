@@ -113,6 +113,7 @@ class ApplianceService {
     required String status,
     required String problem,
     String? trackingId,
+    List<String>? openIds,
   }) {
     final p = problem.trim();
     final t = (trackingId ?? '').trim();
@@ -121,7 +122,38 @@ class ApplianceService {
       'problem': p.length > 300 ? p.substring(0, 300) : p,
       'updatedAt': Timestamp.now(),
       if (t.isNotEmpty) 'trackingId': t,
+      // Every repair of this appliance that is still open. An appliance can
+      // have more than one at the same time, and the QR page shows them all.
+      if (openIds != null && openIds.isNotEmpty) 'openIds': openIds,
     };
+  }
+
+  // Open (not Completed / Declined) requests, newest first.
+  static List<QueryDocumentSnapshot<Map<String, dynamic>>> _openSorted(
+      Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> docs) {
+    final open = docs.where((d) {
+      final s = d.data()['status'];
+      return s != 'Completed' && s != 'Declined';
+    }).toList()
+      ..sort((a, b) {
+        final at = a.data()['createdAt'];
+        final bt = b.data()['createdAt'];
+        if (at is Timestamp && bt is Timestamp) return bt.compareTo(at);
+        return 0;
+      });
+    return open;
+  }
+
+  // The `currentRepair` map for a list of open requests (newest first).
+  static Map<String, dynamic> _currentFromOpen(
+      List<QueryDocumentSnapshot<Map<String, dynamic>>> open) {
+    final d = open.first.data();
+    return currentFor(
+      status: (d['status'] as String?) ?? '',
+      problem: (d['problemDescription'] as String?) ?? '',
+      trackingId: trackingOf(open.first.id, d),
+      openIds: [for (final o in open) trackingOf(o.id, o.data())],
+    );
   }
 
   // The tracking ID of a request document (new requests use it as the
@@ -233,20 +265,21 @@ class ApplianceService {
       final id = ((data['applianceId'] as String?) ?? '').trim();
       final status = (data['status'] as String?) ?? '';
       if (id.isEmpty || status == 'Completed' || status == 'Declined') return;
-      await ref(id).update({
-        'currentRepair': currentFor(
-            status: status,
-            problem: (data['problemDescription'] as String?) ?? '',
-            trackingId: trackingOf(requestDocId, data)),
-      });
+
+      // Rebuilt from ALL open repairs of this appliance, so changing one
+      // request no longer hides the others (or shows the wrong one).
+      final snap = await _db
+          .collection('repairRequests')
+          .where('applianceId', isEqualTo: id)
+          .get();
+      final open = _openSorted(snap.docs);
+      if (open.isEmpty) return;
+      await ref(id).update({'currentRepair': _currentFromOpen(open)});
     } catch (e) {
       debugPrint('syncCurrent failed: $e');
     }
   }
 
-  /// Recalculates whether the appliance has a repair in progress, from the
-  /// requests linked to it. Called when a request is Completed or Declined.
-  /// Best-effort: never blocks the status change.
   Future<void> refreshActiveFor(String requestDocId) async {
     try {
       final reqSnap =
@@ -263,17 +296,7 @@ class ApplianceService {
         .collection('repairRequests')
         .where('applianceId', isEqualTo: applianceId)
         .get();
-    // Requests that are still open, newest first
-    final open = snap.docs.where((d) {
-      final s = d.data()['status'];
-      return s != 'Completed' && s != 'Declined';
-    }).toList()
-      ..sort((a, b) {
-        final at = a.data()['createdAt'];
-        final bt = b.data()['createdAt'];
-        if (at is Timestamp && bt is Timestamp) return bt.compareTo(at);
-        return 0;
-      });
+    final open = _openSorted(snap.docs);
 
     final update = <String, dynamic>{
       'hasActiveRepair': open.isNotEmpty,
@@ -281,11 +304,7 @@ class ApplianceService {
       'activeTrackingId': FieldValue.delete(),
     };
     if (open.isNotEmpty) {
-      final d = open.first.data();
-      update['currentRepair'] = currentFor(
-          status: (d['status'] as String?) ?? '',
-          problem: (d['problemDescription'] as String?) ?? '',
-          trackingId: trackingOf(open.first.id, d));
+      update['currentRepair'] = _currentFromOpen(open);
     } else {
       update['currentRepair'] = FieldValue.delete();
     }

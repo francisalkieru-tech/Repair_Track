@@ -290,8 +290,12 @@ class _TechnicianJobDetailScreenState
 
     setState(() => _isSubmitting = true);
     try {
-      final allJobsSnap =
-          await FirebaseFirestore.instance.collection('repairRequests').get();
+      // Only this technician's jobs (reading every request was slow and
+      // got slower as the shop grew).
+      final allJobsSnap = await FirebaseFirestore.instance
+          .collection('repairRequests')
+          .where('assignedTechnician', isEqualTo: techName)
+          .get();
       final allJobs =
           allJobsSnap.docs.map((d) => {...d.data(), 'id': d.id}).toList();
       final otherActiveJobs = activeJobsForTechnician(allJobs, techName)
@@ -327,10 +331,12 @@ class _TechnicianJobDetailScreenState
       ),
       body: SafeArea(
         child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
-              .collection('repairRequests')
-              .doc(widget.docId)
-              .snapshots(),
+          stream: FirestoreService.shared(
+              'request:${widget.docId}',
+              () => FirebaseFirestore.instance
+                  .collection('repairRequests')
+                  .doc(widget.docId)
+                  .snapshots()),
           builder: (context, snapshot) {
             final data = snapshot.data?.data() ?? widget.data;
             return _buildStatusTab(context, data);
