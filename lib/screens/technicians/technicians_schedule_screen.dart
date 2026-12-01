@@ -5,6 +5,7 @@ import '../../utils/colors.dart';
 import '../../utils/ui_widgets.dart';
 import 'technicians_job_details.dart';
 import '../../utils/constants.dart';
+import '../../utils/schedule_info.dart';
 
 
 class TechnicianScheduleTabContent extends StatefulWidget {
@@ -44,16 +45,18 @@ class _TechnicianScheduleTabContentState
         final scheduledJobs = (snapshot.data?.docs ?? [])
             .where((d) =>
                 d.data() is Map &&
-                (d.data() as Map)['scheduledVisit'] != null &&
+                scheduleOf(Map<String, dynamic>.from(d.data() as Map))
+                        ?.isVisit ==
+                    true &&
                 (d.data() as Map)['status'] != 'Declined' &&
                 (d.data() as Map)['status'] != 'Completed')
             .toList();
 
         final jobsByDay = <DateTime, List<QueryDocumentSnapshot>>{};
         for (final doc in scheduledJobs) {
-          final ts = (doc.data() as Map)['scheduledVisit'] as Timestamp;
-          final day =
-              DateTime(ts.toDate().year, ts.toDate().month, ts.toDate().day);
+          final at =
+              scheduleOf(Map<String, dynamic>.from(doc.data() as Map))!.at;
+          final day = DateTime(at.year, at.month, at.day);
           jobsByDay.putIfAbsent(day, () => []).add(doc);
         }
 
@@ -270,8 +273,8 @@ class _ScheduledJobCard extends StatelessWidget {
     final customerName = data['name'] as String? ?? '';
     final contactNumber = data['contactNumber'] as String? ?? '';
     final address = data['address'] as String? ?? '';
-    final ts = data['scheduledVisit'] as Timestamp?;
-    final time = ts != null ? TimeOfDay.fromDateTime(ts.toDate()) : null;
+    final info = scheduleOf(data);
+    final time = info != null ? TimeOfDay.fromDateTime(info.at) : null;
 
     return Material(
       color: AppColors.white,
@@ -357,7 +360,24 @@ class _ScheduledJobCard extends StatelessWidget {
                   ],
                 ),
               ],
-              if (address.isNotEmpty) ...[
+              // Tech Visit: where to go. On-Site: the customer comes to the
+              // shop, so the address is not needed.
+              if (info != null && !info.isVisit) ...[
+                const SizedBox(height: 4),
+                const Row(
+                  children: [
+                    Icon(Icons.store_outlined,
+                        size: 14, color: AppColors.textGray),
+                    SizedBox(width: 4),
+                    Expanded(
+                      child: Text('On-Site: customer brings it to the shop',
+                          style: TextStyle(
+                              fontSize: AppColors.fontCaption,
+                              color: AppColors.textGray)),
+                    ),
+                  ],
+                ),
+              ] else if (address.isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,

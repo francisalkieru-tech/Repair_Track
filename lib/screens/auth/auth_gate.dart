@@ -30,6 +30,7 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
     }
 
     User? user = FirebaseAuth.instance.currentUser;
+    var restoreTimedOut = false;
     if (user == null) {
       try {
         user = await FirebaseAuth.instance
@@ -38,10 +39,19 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
             .timeout(const Duration(seconds: 10));
       } catch (_) {
         user = FirebaseAuth.instance.currentUser;
+        restoreTimedOut = true;
       }
     }
 
     if (user == null) {
+      // If the saved session could not be restored in time (slow phone or
+      // network), that does NOT mean the person is logged out. Offer Retry
+      // instead of sending them to the login page, so they are never asked
+      // to log in again just because the start-up was slow.
+      if (restoreTimedOut) {
+        if (mounted) setState(() => _roleCheckFailed = true);
+        return;
+      }
       _goTo(const WelcomeScreen());
       return;
     }

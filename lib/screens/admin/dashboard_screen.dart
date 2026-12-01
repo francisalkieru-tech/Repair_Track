@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../../services/firestore_service.dart';
 import '../../utils/constants.dart';
+import '../../utils/schedule_info.dart';
 import '../../utils/ui_widgets.dart';
 import '../../utils/technician_availability.dart';
 import 'admin_theme.dart';
@@ -1007,15 +1008,15 @@ class _TodayScheduleCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final now = DateTime.now();
 
+    // Same rule as the Schedule screen: Tech Visits only.
     final todayJobs = all.where((data) {
-      final ts = data['scheduledVisit'];
-      if (ts is! Timestamp) return false;
+      final info = scheduleOf(data);
+      if (info == null || !info.isVisit) return false;
       if (data['status'] == AppConstants.statusDeclined) return false;
-      final d = ts.toDate();
+      final d = info.at;
       return d.year == now.year && d.month == now.month && d.day == now.day;
     }).toList()
-      ..sort((a, b) => (a['scheduledVisit'] as Timestamp)
-          .compareTo(b['scheduledVisit'] as Timestamp));
+      ..sort((a, b) => scheduleOf(a)!.at.compareTo(scheduleOf(b)!.at));
 
     final dateLabel = '${_weekdayNames[now.weekday - 1]}, '
         '${_shortMonths[now.month - 1]} ${now.day}';
@@ -1041,7 +1042,7 @@ class _TodayScheduleCard extends StatelessWidget {
                   const Divider(height: 24, color: Color(0xFFEDEDED)),
               itemBuilder: (context, index) {
                 final data = todayJobs[index];
-                final visit = (data['scheduledVisit'] as Timestamp).toDate();
+                final visit = scheduleOf(data)!.at;
 
                 final customer = (data['name'] ?? '') as String;
                 final address = (data['address'] ?? '') as String;

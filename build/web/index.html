@@ -18,21 +18,79 @@
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="A new Flutter project.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Mobile and QR-based appliance repair tracking system.">
+  <meta name="theme-color" content="#111111">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="flutter_application_1">
+  <meta name="apple-mobile-web-app-title" content="RepairTrack">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
 
-  <title>flutter_application_1</title>
+  <title>RepairTrack</title>
   <link rel="manifest" href="manifest.json">
+
+  <!-- Loading screen shown while the Flutter app downloads and starts -->
+  <style>
+    html, body { margin: 0; height: 100%; background: #ffffff; }
+    #splash {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: #ffffff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      transition: opacity 0.4s ease;
+      font-family: Arial, Helvetica, sans-serif;
+    }
+    #splash img { width: 96px; height: 96px; object-fit: contain; }
+    #splash .name { font-size: 20px; font-weight: 700; color: #111111; letter-spacing: 0.3px; }
+    #splash .bar {
+      width: 120px;
+      height: 4px;
+      background: #e5e7eb;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    #splash .bar::after {
+      content: "";
+      display: block;
+      width: 40%;
+      height: 100%;
+      background: #111111;
+      border-radius: 4px;
+      animation: rt-slide 1s infinite ease-in-out;
+    }
+    @keyframes rt-slide {
+      0%   { margin-left: -40%; }
+      100% { margin-left: 100%; }
+    }
+  </style>
 </head>
 <body>
+  <div id="splash">
+    <img src="assets/icon/app_logo.png" alt="RepairTrack">
+    <div class="name">RepairTrack</div>
+    <div class="bar"></div>
+  </div>
+
+  <!-- Remove the loading screen as soon as the app draws its first frame -->
+  <script>
+    window.addEventListener('flutter-first-frame', function () {
+      var splash = document.getElementById('splash');
+      if (!splash) return;
+      splash.style.opacity = '0';
+      setTimeout(function () { splash.remove(); }, 400);
+    });
+  </script>
+
   <!--
     You can customize the "flutter_bootstrap.js" script.
     This is useful to provide a custom configuration to the Flutter loader

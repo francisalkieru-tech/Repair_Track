@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../../services/firestore_service.dart';
 import '../../utils/constants.dart';
+import '../../utils/schedule_info.dart';
 import '../../utils/ui_widgets.dart';
 import 'admin_theme.dart';
 import 'requests_screen.dart' show showQrDialog;
@@ -27,18 +28,24 @@ class ScheduleScreen extends StatelessWidget {
           }
           final allDocs = snapshot.data?.docs ?? [];
 
+          // Tech Visits only (On-Site bring-ins are not listed here). A visit
+          // stays on the list while the repair is still open, even after its
+          // status moved on from "Tech Visit" (e.g. In Process), and goes away
+          // once it is Completed or Declined.
           final scheduledDocs = allDocs.where((d) {
             final data = d.data() as Map<String, dynamic>;
-            return AppConstants.isTechVisit(data['status'] as String?) &&
-                data['scheduledVisit'] != null;
+            final status = data['status'] as String?;
+            if (status == AppConstants.statusCompleted ||
+                status == AppConstants.statusDeclined) {
+              return false;
+            }
+            return scheduleOf(data)?.isVisit == true;
           }).toList();
 
           scheduledDocs.sort((a, b) {
-            final aTs = (a.data() as Map<String, dynamic>)['scheduledVisit']
-                as Timestamp;
-            final bTs = (b.data() as Map<String, dynamic>)['scheduledVisit']
-                as Timestamp;
-            return aTs.compareTo(bTs);
+            final aAt = scheduleOf(a.data() as Map<String, dynamic>)!.at;
+            final bAt = scheduleOf(b.data() as Map<String, dynamic>)!.at;
+            return aAt.compareTo(bAt);
           });
 
           return Column(
@@ -68,8 +75,8 @@ class ScheduleScreen extends StatelessWidget {
                     ? const Center(
                         child: Text(
                           'No Tech Visits scheduled right now.\n\n'
-                          'Requests will show up here once their status is '
-                          'set to "Tech Visit" with a schedule.',
+                          'Requests show up here after you set a Tech Visit '
+                          'schedule in "Set schedule and technician".',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: kAdminTextGray),
                         ),
@@ -150,10 +157,9 @@ class _ScheduleCard extends StatelessWidget {
     final applianceType = data['applianceType'] ?? '';
     final contactNumber = data['contactNumber'] ?? '';
     final status = data['status'] ?? '';
-    final scheduledVisit = data['scheduledVisit'] as Timestamp?;
-    final scheduleLabel = scheduledVisit != null
-        ? _formatScheduleLabel(scheduledVisit.toDate())
-        : '—';
+    final info = scheduleOf(data);
+    final scheduleLabel =
+        info != null ? _formatScheduleLabel(info.at) : '—';
     final colors = statusColors(status);
 
     return Material(
@@ -241,9 +247,13 @@ class _ScheduleCard extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  const Text(
-                    'Schedule',
-                    style: TextStyle(fontSize: 10, color: Color(0xFF555555)),
+                  Text(
+                    info == null ? 'Schedule' : info.kindLabel.toUpperCase(),
+                    style: const TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.4,
+                        color: Color(0xFF555555)),
                   ),
                   Text(
                     scheduleLabel,
@@ -302,11 +312,10 @@ void _showScheduleDetails(BuildContext context, Map<String, dynamic> data) {
   final problemDescription = data['problemDescription'] ?? '';
   final assignedTechnician = data['assignedTechnician'] as String?;
   final status = data['status'] ?? '';
-  final scheduledVisit = data['scheduledVisit'] as Timestamp?;
+  final info = scheduleOf(data);
   final colors = statusColors(status);
-  final scheduleLabel = scheduledVisit != null
-      ? _formatScheduleLabel(scheduledVisit.toDate(), relative: false)
-      : '—';
+  final scheduleLabel =
+      info != null ? _formatScheduleLabel(info.at, relative: false) : '—';
 
   showDialog(
     context: context,
@@ -367,7 +376,7 @@ void _showScheduleDetails(BuildContext context, Map<String, dynamic> data) {
                   const SizedBox(height: 18),
                   _DetailRow(
                       icon: Icons.event_outlined,
-                      label: 'Scheduled Visit',
+                      label: info?.isVisit == false ? 'Bring-in schedule' : 'Scheduled Visit',
                       value: scheduleLabel),
                   _DetailRow(
                       icon: Icons.person_outline,

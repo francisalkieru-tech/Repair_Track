@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:lottie/lottie.dart';
 
+import 'auth_gate.dart';
 import 'login_screen.dart';
 import 'customer_register_screen.dart';
 import '../tracking/tracking_input_screen.dart';
@@ -21,6 +23,22 @@ class _WelcomeScreenState extends State<WelcomeScreen>
   void initState() {
     super.initState();
     _controller = AnimationController(vsync: this);
+
+    // Safety net: this page is only for people who are logged out. If
+    // someone who is still signed in lands here (for example by pressing
+    // Back), send them straight to their home screen instead of asking them
+    // to log in again. Logging out clears the session first, so this never
+    // blocks a real logout.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (FirebaseAuth.instance.currentUser != null) {
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(builder: (_) => const AuthGateScreen()),
+          (route) => false,
+        );
+      }
+    });
   }
 
   @override
