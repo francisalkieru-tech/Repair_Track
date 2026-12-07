@@ -24,11 +24,7 @@ class _WelcomeScreenState extends State<WelcomeScreen>
     super.initState();
     _controller = AnimationController(vsync: this);
 
-    // Safety net: this page is only for people who are logged out. If
-    // someone who is still signed in lands here (for example by pressing
-    // Back), send them straight to their home screen instead of asking them
-    // to log in again. Logging out clears the session first, so this never
-    // blocks a real logout.
+    // Safety net: this page is only for people who are logged out. If someone who is still signed in ends up here (for example by pressing Back), send them to their home screen instead of asking them to log in again. Logging out clears the session first, so a real logout is never blocked.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (FirebaseAuth.instance.currentUser != null) {

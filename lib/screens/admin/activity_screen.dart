@@ -7,9 +7,6 @@ import '../../utils/ui_widgets.dart';
 import '../../utils/report_pdf.dart';
 import 'admin_theme.dart';
 
-/// Recent Activity (own tab): the latest status changes across all tickets,
-/// newest first — ticket number, appliance, status badge, who and when.
-/// Reassignments show as "Technician reassigned from X to Y".
 class ActivityScreen extends StatelessWidget {
   const ActivityScreen({super.key});
 
@@ -32,7 +29,6 @@ class ActivityScreen extends StatelessWidget {
       child: StreamBuilder<QuerySnapshot>(
         stream: FirestoreService().streamRepairRequests(),
         builder: (context, snapshot) {
-          // Show a clear error instead of an endless spinner / blank screen.
           if (snapshot.hasError) {
             return AppErrorState(message: friendlyErrorMessage(snapshot.error));
           }
@@ -42,7 +38,7 @@ class ActivityScreen extends StatelessWidget {
             );
           }
 
-          // Flatten every ticket's status history into one feed
+          
           final events = <_Event>[];
           for (final doc in snapshot.data?.docs ?? []) {
             final data = doc.data() as Map<String, dynamic>;
@@ -181,7 +177,6 @@ class ActivityScreen extends StatelessWidget {
   }
 }
 
-/// Printable monthly report for Admin: pick a month, then Print / Save PDF.
 class _ReportBar extends StatefulWidget {
   final List<Map<String, dynamic>> requests;
   const _ReportBar({required this.requests});

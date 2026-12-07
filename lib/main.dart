@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:app_links/app_links.dart';
 import 'firebase_options.dart';
 import 'screens/auth/auth_gate.dart';
@@ -13,6 +14,17 @@ void main() async {
   await Firebase.initializeApp(
     options: DefaultFirebaseOptions.currentPlatform,
   );
+
+  // Let Firebase finish loading the saved login first, so the app does not
+  // open the login page for someone who is still signed in. It waits at most
+  // a few seconds and never blocks the app from starting.
+  try {
+    await FirebaseAuth.instance
+        .authStateChanges()
+        .first
+        .timeout(const Duration(seconds: 4));
+  } catch (_) {}
+
   runApp(const MyApp());
 }
 

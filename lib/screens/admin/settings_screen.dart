@@ -9,7 +9,6 @@ import '../../services/storage_service.dart';
 import '../auth/Welcome_screen.dart';
 import '../../utils/constants.dart';
 import '../../utils/shop_schedule.dart';
-import 'package:firebase_core/firebase_core.dart' show FirebaseException;
 import 'admin_theme.dart';
 
 class SettingsScreen extends StatefulWidget {

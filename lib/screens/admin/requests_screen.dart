@@ -525,6 +525,9 @@ void _openScheduleSheet(BuildContext context, String docId, Map<String, dynamic>
         contactNumber: data['contactNumber'] ?? '',
         address: data['address'] ?? '',
         applianceType: data['applianceType'] ?? '',
+        // Old requests that already have a technician keep it selected.
+        currentTechnician: data['assignedTechnician'] as String?,
+        initialServiceMode: data['serviceMode'] as String?,
       ),
     );
   }

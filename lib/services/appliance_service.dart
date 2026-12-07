@@ -182,7 +182,7 @@ class ApplianceService {
       'repairCount': 0,
       'history': <Map<String, dynamic>>[],
       'hasActiveRepair': hasActiveRepair,
-      if (currentRepair != null) 'currentRepair': currentRepair,
+      'currentRepair': ?currentRepair,
     };
   }
 

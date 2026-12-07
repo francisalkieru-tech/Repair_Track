@@ -31,12 +31,29 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
 
     User? user = FirebaseAuth.instance.currentUser;
     var restoreTimedOut = false;
+    debugPrint('[AuthGate] signed-in user at start: ${user?.uid}');
+
     if (user == null) {
       try {
         user = await FirebaseAuth.instance
             .authStateChanges()
             .first
             .timeout(const Duration(seconds: 10));
+        debugPrint('[AuthGate] first login event: ${user?.uid}');
+
+        // The first event can be "nobody" even though a saved session is
+        // about to be restored. Give it a moment before showing the login page.
+        if (user == null) {
+          try {
+            user = await FirebaseAuth.instance
+                .authStateChanges()
+                .firstWhere((u) => u != null)
+                .timeout(const Duration(milliseconds: 2500));
+          } catch (_) {
+            user = FirebaseAuth.instance.currentUser;
+          }
+          debugPrint('[AuthGate] after waiting a bit: ${user?.uid}');
+        }
       } catch (_) {
         user = FirebaseAuth.instance.currentUser;
         restoreTimedOut = true;
@@ -44,14 +61,12 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
     }
 
     if (user == null) {
-      // If the saved session could not be restored in time (slow phone or
-      // network), that does NOT mean the person is logged out. Offer Retry
-      // instead of sending them to the login page, so they are never asked
-      // to log in again just because the start-up was slow.
+      // If the saved login did not come back in time (slow phone or network), that does not mean the person logged out. Show Retry instead of the login page, so nobody has to log in again just because the app started slowly.
       if (restoreTimedOut) {
         if (mounted) setState(() => _roleCheckFailed = true);
         return;
       }
+      debugPrint('[AuthGate] no saved session, showing the login page');
       _goTo(const WelcomeScreen());
       return;
     }
